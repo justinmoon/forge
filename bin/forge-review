@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Generate a step-by-step AI tutorial review of a branch as a JSON artifact.
+# codex runs inside an ephemeral microVM (forge-codex-vm), never on the host.
+# Usage: forge-review <branch> <sha>
+# Output: $FORGE_DIR/reviews/<branch>.json — see forge-review.mjs.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+# shellcheck source=./forge-lib.sh
+source "$SCRIPT_DIR/forge-lib.sh"
+
+export FORGE_DIR FORGE_BARE_REPO="$BARE_REPO"
+exec node "$SCRIPT_DIR/forge-review.mjs" "$@"

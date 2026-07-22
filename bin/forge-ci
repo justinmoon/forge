@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Run CI for a branch head inside microVMs on compute. The coordinator,
+# canonical repository, VM runner, state, and logs all live on this host.
+# Usage: forge-ci <branch> <sha>
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+# shellcheck source=./forge-lib.sh
+source "$SCRIPT_DIR/forge-lib.sh"
+
+branch="$1"
+sha="$2"
+short="${sha:0:12}"
+log="$FORGE_DIR/logs/$(sanitize "$branch")-$short.log"
+started="$(date +%s)"
+
+finish() {
+  local status="$1"
+  # Newest push wins: only publish if this sha is still the branch head.
+  local head
+  head="$(git -C "$BARE_REPO" rev-parse -q --verify "refs/heads/$branch" 2>/dev/null || true)"
+  if [ -n "$head" ] && [ "$head" != "$sha" ]; then
+    status="superseded"
+  fi
+  write_state "$branch" "$sha" "$status" "$log" "$started"
+  echo "forge-ci: $branch@$short -> $status ($(($(date +%s) - started))s)"
+}
+trap 'finish "error"' ERR
+
+write_state "$branch" "$sha" "running" "$log" "$started"
+echo "forge-ci: $branch@$short starting ($(date))"
+
+rc=0
+"$SCRIPT_DIR/forge-ci-vm" "$sha" "$CI_FAST_COMMAND" "$CI_BROWSER_COMMAND" || rc=$?
+
+echo "forge-ci: exit code $rc"
+if [ "$rc" -eq 0 ]; then
+  finish "pass"
+else
+  finish "fail"
+fi
+exit 0

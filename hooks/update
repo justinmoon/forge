@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Bare-repo update hook: master only advances through the forge merge gate.
+set -euo pipefail
+
+refname="$1"
+
+if [ "$refname" = "refs/heads/master" ] && [ "${FORGE_MERGE:-}" != "1" ]; then
+  echo "forge: direct pushes to master are rejected." >&2
+  echo "forge: push a branch, then merge it with 'just forge-merge <branch>'." >&2
+  exit 1
+fi
+
+exit 0

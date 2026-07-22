@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# Run codex inside an ephemeral microVM against a checkout of <sha>.
+# Usage: forge-codex-vm <sha> <prompt-file> [output-schema-file]
+#
+# stdout is exactly the codex --json event stream (JSONL); everything else
+# goes to stderr. The guest sees a disposable clone of the repo and codex's
+# own credentials (staged into the session share by `v` itself) — never the
+# host filesystem. The VM is torn down when this script exits, so there is
+# no session to resume and no state to clean up later.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+# shellcheck source=./forge-lib.sh
+source "$SCRIPT_DIR/forge-lib.sh"
+
+sha="${1:-}"
+prompt_file="${2:-}"
+schema_file="${3:-}"
+if [ -z "$sha" ] || [ ! -f "$prompt_file" ]; then
+  echo "usage: forge-codex-vm <sha> <prompt-file> [output-schema-file]" >&2
+  exit 2
+fi
+
+workdir="$FORGE_DIR/review/codex-${sha:0:12}-$$"
+vm_id=""
+cleanup() {
+  if [ -n "$vm_id" ]; then
+    "$V_BIN" down "$vm_id" -f >/dev/null 2>&1 || true
+  fi
+  rm -rf "$workdir"
+}
+trap cleanup EXIT
+
+mkdir -p "$FORGE_DIR/review"
+rm -rf "$workdir"
+git clone -q "$BARE_REPO" "$workdir"
+git -C "$workdir" checkout -q "$sha"
+
+# The guest reads its instructions from the repo share; a generated script
+# avoids quoting the prompt (which can be ~100KB) through ssh argv.
+mkdir -p "$workdir/.forge-codex"
+cp "$prompt_file" "$workdir/.forge-codex/prompt.txt"
+schema_flag=""
+if [ -n "$schema_file" ]; then
+  cp "$schema_file" "$workdir/.forge-codex/schema.json"
+  schema_flag="--output-schema /host-repo/.forge-codex/schema.json"
+fi
+cat >"$workdir/.forge-codex/run.sh" <<GUEST
+set -euo pipefail
+# v stages codex's auth into /session, but linux qemu 9p surfaces host files
+# as root-owned and the auth file is 0600 — unreadable for the agent user.
+# Copy it into the agent's home with sudo (passwordless in the guest).
+mkdir -p /home/agent/.codex
+sudo rm -f /home/agent/.codex/auth.json
+sudo install -o agent -g users -m 600 /session/codex-auth.json /home/agent/.codex/auth.json
+rm -rf /vm-cache/work
+git clone -q /host-repo /vm-cache/work
+cd /vm-cache/work
+git checkout -q $sha
+codex exec -s read-only --json $schema_flag "\$(cat /host-repo/.forge-codex/prompt.txt)" </dev/null
+GUEST
+
+cd "$workdir"
+
+# `v up` repoints global /tmp/agent-vm-* symlinks that the runner resolves
+# at boot, so concurrent boots (CI and review fire on the same push) must be
+# serialized until the guest is actually up. forge-ci takes the same lock.
+exec 9>"$FORGE_DIR/vm-boot.lock"
+flock 9
+up_out="$("$V_BIN" up review --local --no-ssh --no-tmux-window --mem "$REVIEW_VM_MEM")"
+echo "$up_out" >&2
+vm_id="$(echo "$up_out" | awk 'NF {last=$0} END {print last}')"
+
+"$V_BIN" exec "$vm_id" -- "$GUEST_READY" >&2
+flock -u 9
+
+"$V_BIN" exec "$vm_id" -- "bash /host-repo/.forge-codex/run.sh"

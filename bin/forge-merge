@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# Merge a branch into master through the forge gate.
+# Usage: forge-merge <branch> [--force]
+# Requires green CI for the branch's current head unless --force is given.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+# shellcheck source=./forge-lib.sh
+source "$SCRIPT_DIR/forge-lib.sh"
+
+branch="${1:-}"
+force="${2:-}"
+[ -n "$branch" ] || { echo "usage: forge-merge <branch> [--force]" >&2; exit 2; }
+
+head="$(git -C "$BARE_REPO" rev-parse -q --verify "refs/heads/$branch" 2>/dev/null || true)"
+[ -n "$head" ] || { echo "forge-merge: no such branch: $branch" >&2; exit 1; }
+
+if [ "$force" != "--force" ]; then
+  state="$(read_state "$branch" || true)"
+  status="$(echo "$state" | sed -n 's/^status=//p')"
+  state_sha="$(echo "$state" | sed -n 's/^sha=//p')"
+  if [ "$status" != "pass" ]; then
+    echo "forge-merge: CI for $branch is '$status', not 'pass' (use --force to override)" >&2
+    exit 1
+  fi
+  if [ "$state_sha" != "$head" ]; then
+    echo "forge-merge: CI passed for ${state_sha:0:12} but branch head is ${head:0:12}; wait for CI" >&2
+    exit 1
+  fi
+fi
+
+# The tested tree must be the landed tree: if master advanced past this
+# branch since its CI ran, the merge result was never tested (a textually
+# clean merge can still be semantically broken). Re-land on top of master.
+if ! git -C "$BARE_REPO" merge-base --is-ancestor master "$head"; then
+  if [ "${2:-}" = "--force" ]; then
+    echo "forge-merge: WARNING master advanced past $branch; merging anyway (--force)" >&2
+  else
+    echo "forge-merge: master has advanced past $branch; merge master into the branch and re-land (or --force)" >&2
+    exit 1
+  fi
+fi
+
+# Refuse before touching the workdir if the merge would conflict. merge-tree
+# merges in memory (no worktree, no index), so a doomed merge leaves nothing
+# behind.
+if ! git -C "$BARE_REPO" merge-tree --write-tree master "$head" >/dev/null; then
+  echo "forge-merge: $branch conflicts with master; merge master into the branch, resolve, and re-land" >&2
+  exit 1
+fi
+
+workdir="$FORGE_DIR/merge-workdir"
+if [ ! -d "$workdir/.git" ]; then
+  git clone -q "$BARE_REPO" "$workdir"
+  git -C "$workdir" config user.name "Jiggy Forge"
+  git -C "$workdir" config user.email "forge@compute"
+fi
+
+cd "$workdir"
+git fetch -q --prune origin
+# Clear any mid-merge state a crashed or interrupted run left behind;
+# checkout refuses to switch branches over unresolved conflict entries.
+git reset -q --hard
+git checkout -q master
+git reset -q --hard origin/master
+
+# Refuse if the branch head moved between our check and the merge.
+current="$(git rev-parse -q --verify "origin/$branch")"
+if [ "$current" != "$head" ]; then
+  echo "forge-merge: branch moved during merge; retry" >&2
+  exit 1
+fi
+
+git merge --no-ff -q -m "merge: $branch (forge)" "origin/$branch"
+FORGE_MERGE=1 git push -q origin master
+echo "forge-merge: merged $branch (${head:0:12}) into master; deploy starting"

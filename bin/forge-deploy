@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Mirror master and invoke the repository-owned deployment callback.
+# Usage: forge-deploy <sha>
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+# shellcheck source=./forge-lib.sh
+source "$SCRIPT_DIR/forge-lib.sh"
+
+sha="$1"
+started="$(date +%s)"
+log_hint="$FORGE_DIR/logs/deploy-latest.log"
+
+exec 9>"$FORGE_DIR/deploy.lock"
+flock 9
+
+echo "forge-deploy: deploying ${sha:0:12} ($(date))"
+write_state "deploy" "$sha" "running" "$log_hint" "$started"
+
+fail() {
+  write_state "deploy" "$sha" "fail" "$log_hint" "$started"
+  echo "forge-deploy: FAILED (see log)"
+  exit 1
+}
+trap fail ERR
+
+# GitHub is a mirror of the forge, never the source of truth. Force keeps a
+# stray direct GitHub push from wedging later forge deploys.
+if git -C "$BARE_REPO" push -q --force github master 2>/dev/null; then
+  echo "forge-deploy: mirrored master to github"
+else
+  echo "forge-deploy: WARNING github mirror push failed (non-fatal)"
+fi
+
+if [ -n "$DEPLOY_HOST" ] && [ -n "$DEPLOY_PATH" ]; then
+  echo "forge-deploy: invoking $DEPLOY_HOST:$DEPLOY_PATH"
+  ssh -o BatchMode=yes "$DEPLOY_HOST" "$DEPLOY_PATH" "$sha"
+else
+  echo "forge-deploy: no callback configured; mirror-only deploy"
+fi
+
+write_state "deploy" "$sha" "pass" "$log_hint" "$started"
+echo "forge-deploy: done in $(($(date +%s) - started))s"

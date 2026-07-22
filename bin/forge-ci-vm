@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# Boots the two CI lanes as microVMs from the canonical local bare repo,
+# runs them concurrently, and exits with the combined result.
+# Usage: forge-ci-vm <sha> <fast-command> <browser-command>
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+# shellcheck source=./forge-lib.sh
+source "$SCRIPT_DIR/forge-lib.sh"
+
+sha="$1"
+fast_command="$2"
+browser_command="$3"
+short="${sha:0:12}"
+
+FAST_VM_MEM="${FORGE_CI_FAST_VM_MEM:-4G}"
+BROWSER_VM_MEM="${FORGE_CI_VM_MEM:-6G}"
+
+workdir="$FORGE_DIR/ci/jiggy-$short"
+vm_fast="jiggy-$short-fast"
+vm_browser="jiggy-$short-browser"
+
+cleanup() {
+  "$V_BIN" down "$vm_fast" -f >/dev/null 2>&1 || true
+  "$V_BIN" down "$vm_browser" -f >/dev/null 2>&1 || true
+  rm -rf "$workdir"
+}
+trap cleanup EXIT
+
+# One CI run at a time: keeps the persistent per-lane cache disks (qemu
+# refuses to share a disk image) always available and the log readable.
+mkdir -p "$FORGE_DIR/ci" "$FORGE_DIR/vm-cache"
+exec 8>"$FORGE_DIR/ci.lock"
+flock 8
+
+# --no-local: plain local clones hardlink in-flight gc temp files, which
+# surface root-unreadable over 9p in the guest.
+rm -rf "$workdir"
+git clone -q --no-local "$BARE_REPO" "$workdir"
+git -C "$workdir" checkout -q "$sha"
+
+# Clear any sessions left by a crashed earlier run of this same sha; with
+# the session dirs gone, `v up` uses these exact VM names.
+"$V_BIN" down "$vm_fast" -f >/dev/null 2>&1 || true
+"$V_BIN" down "$vm_browser" -f >/dev/null 2>&1 || true
+
+cd "$workdir"
+echo "forge-ci-vm: booting microVMs on $(hostname)"
+
+# `v up` repoints global /tmp/agent-vm-* symlinks resolved at boot, so
+# boots are serialized until the guest is up.
+exec 9>"$FORGE_DIR/vm-boot.lock"
+flock 9
+"$V_BIN" up fast --local --no-ssh --no-tmux-window --mem "$FAST_VM_MEM" --cache-image "$FORGE_DIR/vm-cache/fast.raw"
+"$V_BIN" up browser --local --no-ssh --no-tmux-window --mem "$BROWSER_VM_MEM" --cache-image "$FORGE_DIR/vm-cache/browser.raw"
+flock -u 9
+
+# Each lane: wait for /vm-cache to be writable (sshd comes up before the
+# guest's vm-cache oneshot has mounted/chowned it), then build on the VM's
+# ext4 cache disk, not the 9p share (root-owned files, slow file churn).
+run_lane() { # run_lane <vm-id> <command>
+  "$V_BIN" exec "$1" -- 'for _ in $(seq 1 120); do [ -w /vm-cache/tmp ] && break; sleep 1; done; [ -w /vm-cache/tmp ]' || return 1
+  "$V_BIN" exec "$1" -- "rm -rf /vm-cache/work && git clone -q file:///host-repo /vm-cache/work && cd /vm-cache/work && git checkout -q $sha && $2"
+}
+
+echo "forge-ci-vm: [fast] $fast_command"
+echo "forge-ci-vm: [browser] $browser_command"
+# NOTE: lane exit codes depend on pipefail (set at the top): wait returns
+# the pipeline's aggregate status, so a lane failure isn't masked by sed.
+rc=0
+run_lane "$vm_fast" "$fast_command" 2>&1 | sed 's/^/[fast] /' &
+pid_fast=$!
+run_lane "$vm_browser" "$browser_command" 2>&1 | sed 's/^/[browser] /' &
+pid_browser=$!
+wait "$pid_fast" || rc=$?
+wait "$pid_browser" || rc=$?
+
+echo "forge-ci-vm: exit code $rc"
+exit "$rc"
