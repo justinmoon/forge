@@ -9,7 +9,7 @@ source "$SCRIPT_DIR/forge-lib.sh"
 
 sha="$1"
 started="$(date +%s)"
-log_hint="$FORGE_DIR/logs/deploy-latest.log"
+log_hint="$(deploy_log_file "$sha")"
 
 exec 9>"$FORGE_DIR/deploy.lock"
 flock 9
@@ -26,8 +26,16 @@ trap fail ERR
 
 # GitHub is a mirror of the forge, never the source of truth. Force keeps a
 # stray direct GitHub push from wedging later forge deploys.
-if git -C "$BARE_REPO" push -q --force github master 2>/dev/null; then
+current="$(git -C "$BARE_REPO" rev-parse -q --verify refs/heads/master)"
+if [ "$current" != "$sha" ]; then
+  echo "forge-deploy: master moved to ${current:0:12}; refusing stale mirror of ${sha:0:12}" >&2
+  false
+fi
+if git -C "$BARE_REPO" push -q --force github "$sha:refs/heads/master" 2>/dev/null; then
   echo "forge-deploy: mirrored master to github"
+elif [ "$MIRROR_REQUIRED" -eq 1 ]; then
+  echo "forge-deploy: Workgraph github mirror push failed" >&2
+  false
 else
   echo "forge-deploy: WARNING github mirror push failed (non-fatal)"
 fi

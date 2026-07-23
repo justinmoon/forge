@@ -3,11 +3,32 @@
 set -euo pipefail
 
 refname="$1"
+oldvalue="$2"
+newvalue="$3"
 
 if [ "$refname" = "refs/heads/master" ] && [ "${FORGE_MERGE:-}" != "1" ]; then
   echo "forge: direct pushes to master are rejected." >&2
   echo "forge: push a branch, then merge it with 'just forge-merge <branch>'." >&2
   exit 1
+fi
+
+# Workgraph passes the tested ref and commit into receive-pack. Recheck them
+# at ref-update time, and require the landed merge tree to be that tested tree.
+if [ "$refname" = "refs/heads/master" ] && [ "${FORGE_STRICT_MERGE:-}" = "1" ]; then
+  tested_ref="${FORGE_TESTED_REF:-}"
+  tested_sha="${FORGE_TESTED_SHA:-}"
+  expected_master="${FORGE_EXPECTED_MASTER:-}"
+  current_tested="$(git rev-parse -q --verify "$tested_ref" 2>/dev/null || true)"
+  first_parent="$(git rev-parse -q --verify "$newvalue^1" 2>/dev/null || true)"
+  second_parent="$(git rev-parse -q --verify "$newvalue^2" 2>/dev/null || true)"
+  landed_tree="$(git rev-parse -q --verify "$newvalue^{tree}" 2>/dev/null || true)"
+  tested_tree="$(git rev-parse -q --verify "$tested_sha^{tree}" 2>/dev/null || true)"
+  if [ -z "$tested_ref" ] || [ "$current_tested" != "$tested_sha" ] ||
+    [ "$oldvalue" != "$expected_master" ] || [ "$first_parent" != "$oldvalue" ] ||
+    [ "$second_parent" != "$tested_sha" ] || [ "$landed_tree" != "$tested_tree" ]; then
+    echo "forge: Workgraph merge no longer matches the current tested head and ancestry." >&2
+    exit 1
+  fi
 fi
 
 exit 0

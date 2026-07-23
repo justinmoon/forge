@@ -1,8 +1,9 @@
 # Forge
 
-A small personal forge for Jiggy. It owns the canonical bare repository,
-branch CI, the merge gate, AI reviews, and the review UI. It runs on `compute`;
-Jiggy remains deployed on `lab` through a Jiggy-owned callback.
+A small personal forge for Jiggy, plus a narrow gate for Workgraph. It owns
+canonical bare repositories, branch CI, and merge gates. Jiggy also has AI
+reviews and the review UI. It runs on `compute`; Jiggy remains deployed on
+`lab` through a Jiggy-owned callback.
 
 The model is deliberately plain: a pushed branch is the proposal, Git hooks
 wake the coordinator, and flat files under `~/forge` hold status and logs.
@@ -19,11 +20,27 @@ bin/forge-merge my-branch
 Direct pushes to master are rejected. `forge-merge` requires passing CI for
 the current branch head and refuses untested merge results when master moved.
 
+Workgraph uses its own bare repo and flat-file state:
+
+```sh
+./setup.sh workgraph
+FORGE_REPOSITORY=workgraph bin/forge-status my-branch
+FORGE_REPOSITORY=workgraph bin/forge-merge my-branch
+```
+
+Its branch gate boots a fresh QEMU agent-vm and runs only
+`nix develop -c just pre-merge` at the pushed commit. Workgraph has no review
+UI or deploy callback. A passing merge mirrors `master` to GitHub; the forge
+remains the development ingress.
+
 ## Runtime layout
 
-- `~/git/jiggy.git`: canonical bare repository
-- `~/forge/state`: branch and deploy state
-- `~/forge/logs`: CI, review, and deploy logs
+- `~/git/jiggy.git`: Jiggy canonical bare repository
+- `~/forge/state`: Jiggy branch and deploy state
+- `~/forge/logs`: Jiggy CI, review, and deploy logs
+- `~/git/workgraph.git`: Workgraph canonical bare repository
+- `~/forge-workgraph/state`: Workgraph branch state and commit-named CI records
+- `~/forge-workgraph/logs`: Workgraph full-commit CI and mirror logs
 - `~/forge/reviews`, `~/forge/chats`: review artifacts
 - `~/forge/vm-cache`: persistent CI lane disks
 

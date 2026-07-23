@@ -25,15 +25,22 @@ while read -r old new ref; do
   fi
 
   if [ "$branch" = "master" ]; then
-    log="$FORGE_DIR/logs/deploy-latest.log"
-    echo "forge: deploying $new (log: $log)"
-    setsid "$FORGE_BIN/forge-deploy" "$new" </dev/null >"$log" 2>&1 &
+    log="$(deploy_log_file "$new")"
+    if [ "$FORGE_REPOSITORY" = "workgraph" ]; then
+      # forge-merge mirrors Workgraph synchronously and reports failure.
+      echo "forge: master advanced to $new; mirror starting in merge gate (log: $log)"
+    else
+      echo "forge: deploying $new (log: $log)"
+      setsid "$FORGE_BIN/forge-deploy" "$new" </dev/null >"$log" 2>&1 &
+    fi
   else
-    log="$FORGE_DIR/logs/$(sanitize "$branch")-${new:0:12}.log"
+    log="$(ci_log_file "$branch" "$new")"
     echo "forge: ci queued for $branch@${new:0:12} (log: $log)"
     setsid "$FORGE_BIN/forge-ci" "$branch" "$new" </dev/null >>"$log" 2>&1 &
-    review_log="$FORGE_DIR/logs/review-$(sanitize "$branch").log"
-    setsid "$FORGE_BIN/forge-review" "$branch" "$new" </dev/null >"$review_log" 2>&1 &
+    if [ "$ENABLE_REVIEW" -eq 1 ]; then
+      review_log="$FORGE_DIR/logs/review-$(sanitize "$branch").log"
+      setsid "$FORGE_BIN/forge-review" "$branch" "$new" </dev/null >"$review_log" 2>&1 &
+    fi
   fi
 done
 

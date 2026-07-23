@@ -11,6 +11,21 @@ source "$SCRIPT_DIR/forge-lib.sh"
 branch="${1:-}"
 force="${2:-}"
 [ -n "$branch" ] || { echo "usage: forge-merge <branch> [--force]" >&2; exit 2; }
+if [ -n "$force" ] && [ "$force" != "--force" ]; then
+  echo "usage: forge-merge <branch> [--force]" >&2
+  exit 2
+fi
+if [ "$FORGE_REPOSITORY" = "workgraph" ] && [ -n "$force" ]; then
+  echo "forge-merge: Workgraph does not allow bypassing its CI gate" >&2
+  exit 1
+fi
+
+# Keep the tested-head check, master ancestry check, ref update, and required
+# Workgraph mirror in one serial section.
+if [ "$FORGE_REPOSITORY" = "workgraph" ]; then
+  exec 8>"$FORGE_DIR/merge.lock"
+  flock 8
+fi
 
 head="$(git -C "$BARE_REPO" rev-parse -q --verify "refs/heads/$branch" 2>/dev/null || true)"
 [ -n "$head" ] || { echo "forge-merge: no such branch: $branch" >&2; exit 1; }
@@ -20,7 +35,11 @@ if [ "$force" != "--force" ]; then
   status="$(echo "$state" | sed -n 's/^status=//p')"
   state_sha="$(echo "$state" | sed -n 's/^sha=//p')"
   if [ "$status" != "pass" ]; then
-    echo "forge-merge: CI for $branch is '$status', not 'pass' (use --force to override)" >&2
+    if [ "$FORGE_REPOSITORY" = "workgraph" ]; then
+      echo "forge-merge: CI for $branch is '$status', not 'pass'" >&2
+    else
+      echo "forge-merge: CI for $branch is '$status', not 'pass' (use --force to override)" >&2
+    fi
     exit 1
   fi
   if [ "$state_sha" != "$head" ]; then
@@ -70,7 +89,34 @@ if [ "$current" != "$head" ]; then
   echo "forge-merge: branch moved during merge; retry" >&2
   exit 1
 fi
+# Recheck against the master fetched inside this merge attempt. If master
+# moved after the first gate check, only an ancestor already in the tested
+# head remains safe to land.
+if ! git merge-base --is-ancestor origin/master "$head"; then
+  if [ "$force" = "--force" ]; then
+    echo "forge-merge: WARNING master moved beyond tested ancestry; merging anyway (--force)" >&2
+  else
+    echo "forge-merge: master moved beyond tested ancestry; re-land and rerun CI" >&2
+    exit 1
+  fi
+fi
 
 git merge --no-ff -q -m "merge: $branch (forge)" "origin/$branch"
-FORGE_MERGE=1 git push -q origin master
-echo "forge-merge: merged $branch (${head:0:12}) into master; deploy starting"
+merge_sha="$(git rev-parse HEAD)"
+if [ "$FORGE_REPOSITORY" = "workgraph" ]; then
+  FORGE_MERGE=1 \
+    FORGE_STRICT_MERGE=1 \
+    FORGE_TESTED_REF="refs/heads/$branch" \
+    FORGE_TESTED_SHA="$head" \
+    FORGE_EXPECTED_MASTER="$(git rev-parse origin/master)" \
+    git push -q origin master
+else
+  FORGE_MERGE=1 git push -q origin master
+fi
+if [ "$FORGE_REPOSITORY" = "workgraph" ]; then
+  log="$(deploy_log_file "$merge_sha")"
+  "$SCRIPT_DIR/forge-deploy" "$merge_sha" 2>&1 | tee "$log"
+  echo "forge-merge: merged $branch (${head:0:12}) into master and mirrored ${merge_sha:0:12}"
+else
+  echo "forge-merge: merged $branch (${head:0:12}) into master; deploy starting"
+fi

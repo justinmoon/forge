@@ -11,29 +11,40 @@ source "$SCRIPT_DIR/forge-lib.sh"
 branch="$1"
 sha="$2"
 short="${sha:0:12}"
-log="$FORGE_DIR/logs/$(sanitize "$branch")-$short.log"
+log="$(ci_log_file "$branch" "$sha")"
 started="$(date +%s)"
+finished=0
+if [ "$FORGE_REPOSITORY" = "workgraph" ]; then
+  exec >>"$log" 2>&1
+  echo "forge-ci: repository=workgraph branch=$branch sha=$sha"
+fi
 
 finish() {
-  local status="$1"
-  # Newest push wins: only publish if this sha is still the branch head.
-  local head
-  head="$(git -C "$BARE_REPO" rev-parse -q --verify "refs/heads/$branch" 2>/dev/null || true)"
-  if [ -n "$head" ] && [ "$head" != "$sha" ]; then
-    status="superseded"
-  fi
-  write_state "$branch" "$sha" "$status" "$log" "$started"
-  echo "forge-ci: $branch@$short -> $status ($(($(date +%s) - started))s)"
+  local status="$1" actual
+  [ "$finished" -eq 0 ] || return 0
+  finished=1
+  actual="$(write_ci_state "$branch" "$sha" "$status" "$log" "$started")"
+  echo "forge-ci: $branch@$short -> $actual ($(($(date +%s) - started))s)"
 }
 trap 'finish "error"' ERR
 
-write_state "$branch" "$sha" "running" "$log" "$started"
+initial="$(write_ci_state "$branch" "$sha" "running" "$log" "$started")"
+if [ "$initial" = "superseded" ]; then
+  finished=1
+  echo "forge-ci: $branch@$short -> superseded before start"
+  exit 0
+fi
 echo "forge-ci: $branch@$short starting ($(date))"
 
 rc=0
-"$SCRIPT_DIR/forge-ci-vm" "$sha" "$CI_FAST_COMMAND" "$CI_BROWSER_COMMAND" || rc=$?
+if [ "$CI_KIND" = "workgraph" ]; then
+  "$WORKGRAPH_CI_VM" "$sha" || rc=$?
+else
+  "$JIGGY_CI_VM" "$sha" "$CI_FAST_COMMAND" "$CI_BROWSER_COMMAND" || rc=$?
+fi
 
 echo "forge-ci: exit code $rc"
+trap - ERR
 if [ "$rc" -eq 0 ]; then
   finish "pass"
 else

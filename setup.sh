@@ -3,10 +3,20 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+export FORGE_REPOSITORY="${1:-${FORGE_REPOSITORY:-jiggy}}"
 # shellcheck source=./bin/forge-lib.sh
 source "$SCRIPT_DIR/bin/forge-lib.sh"
 
-source_repo="${FORGE_SOURCE_REPO:-git@github.com:justinmoon/jiggy.git}"
+case "$FORGE_REPOSITORY" in
+  jiggy)
+    default_remote="git@github.com:justinmoon/jiggy.git"
+    ;;
+  workgraph)
+    default_remote="git@github.com:justinmoon/workgraph.git"
+    ;;
+esac
+source_repo="${FORGE_SOURCE_REPO:-$default_remote}"
+github_url="${FORGE_GITHUB_URL:-$default_remote}"
 
 echo "forge-setup: bare repo $BARE_REPO"
 mkdir -p "$(dirname "$BARE_REPO")"
@@ -18,15 +28,16 @@ fi
 git -C "$BARE_REPO" symbolic-ref HEAD refs/heads/master
 git -C "$BARE_REPO" config receive.autoGC false
 git -C "$BARE_REPO" config maintenance.auto false
+git -C "$BARE_REPO" config forge.repository "$FORGE_REPOSITORY"
 
 if git -C "$BARE_REPO" remote get-url github >/dev/null 2>&1; then
-  git -C "$BARE_REPO" remote set-url github git@github.com:justinmoon/jiggy.git
+  git -C "$BARE_REPO" remote set-url github "$github_url"
 else
-  git -C "$BARE_REPO" remote add github git@github.com:justinmoon/jiggy.git
+  git -C "$BARE_REPO" remote add github "$github_url"
 fi
 
 ln -sfn "$SCRIPT_DIR/hooks/update" "$BARE_REPO/hooks/update"
 ln -sfn "$SCRIPT_DIR/hooks/post-receive" "$BARE_REPO/hooks/post-receive"
 
-echo "forge-setup: done"
-echo "forge-setup: mac remote: compute:git/jiggy.git"
+echo "forge-setup: done ($FORGE_REPOSITORY)"
+echo "forge-setup: mac remote: compute:git/$FORGE_REPOSITORY.git"
