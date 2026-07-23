@@ -65,7 +65,7 @@ cd "$workdir"
 # `v up` repoints global /tmp/agent-vm-* symlinks that the runner resolves
 # at boot, so concurrent boots (CI and review fire on the same push) must be
 # serialized until the guest is actually up. forge-ci takes the same lock.
-exec 9>"$FORGE_DIR/vm-boot.lock"
+exec 9>"$V_BOOT_LOCK"
 flock 9
 up_out="$("$V_BIN" up review --local --no-ssh --no-tmux-window --mem "$REVIEW_VM_MEM")"
 echo "$up_out" >&2

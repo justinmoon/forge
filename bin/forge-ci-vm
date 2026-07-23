@@ -49,7 +49,7 @@ echo "forge-ci-vm: booting microVMs on $(hostname)"
 
 # `v up` repoints global /tmp/agent-vm-* symlinks resolved at boot, so
 # boots are serialized until the guest is up.
-exec 9>"$FORGE_DIR/vm-boot.lock"
+exec 9>"$V_BOOT_LOCK"
 flock 9
 "$V_BIN" up fast --local --no-ssh --no-tmux-window --mem "$FAST_VM_MEM" --cache-image "$FORGE_DIR/vm-cache/fast.raw"
 "$V_BIN" up browser --local --no-ssh --no-tmux-window --mem "$BROWSER_VM_MEM" --cache-image "$FORGE_DIR/vm-cache/browser.raw"

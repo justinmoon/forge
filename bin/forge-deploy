@@ -32,6 +32,9 @@ if [ "$current" != "$sha" ]; then
   false
 fi
 if git -C "$BARE_REPO" push -q --force github "$sha:refs/heads/master" 2>/dev/null; then
+  if [ "$MIRROR_REQUIRED" -eq 1 ]; then
+    clear_mirror_pending "$sha"
+  fi
   echo "forge-deploy: mirrored master to github"
 elif [ "$MIRROR_REQUIRED" -eq 1 ]; then
   echo "forge-deploy: Workgraph github mirror push failed" >&2

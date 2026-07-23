@@ -31,7 +31,10 @@ FORGE_REPOSITORY=workgraph bin/forge-merge my-branch
 Its branch gate boots a fresh QEMU agent-vm and runs only
 `nix develop -c just pre-merge` at the pushed commit. Workgraph has no review
 UI or deploy callback. A passing merge mirrors `master` to GitHub; the forge
-remains the development ingress.
+remains the development ingress. If that push fails, the forge blocks the next
+merge until `FORGE_REPOSITORY=workgraph bin/forge-retry-mirror` succeeds.
+`./setup.sh workgraph` also runs this retry, so host activation can use the
+existing setup call.
 
 ## Runtime layout
 

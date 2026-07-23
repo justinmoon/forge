@@ -5,30 +5,52 @@ set -euo pipefail
 refname="$1"
 oldvalue="$2"
 newvalue="$3"
+repository="$(git config --local --get forge.repository 2>/dev/null || true)"
 
-if [ "$refname" = "refs/heads/master" ] && [ "${FORGE_MERGE:-}" != "1" ]; then
+if [ "$refname" != "refs/heads/master" ]; then
+  exit 0
+fi
+
+if [ "${FORGE_MERGE:-}" != "1" ]; then
   echo "forge: direct pushes to master are rejected." >&2
   echo "forge: push a branch, then merge it with 'just forge-merge <branch>'." >&2
   exit 1
 fi
 
-# Workgraph passes the tested ref and commit into receive-pack. Recheck them
-# at ref-update time, and require the landed merge tree to be that tested tree.
-if [ "$refname" = "refs/heads/master" ] && [ "${FORGE_STRICT_MERGE:-}" = "1" ]; then
-  tested_ref="${FORGE_TESTED_REF:-}"
-  tested_sha="${FORGE_TESTED_SHA:-}"
-  expected_master="${FORGE_EXPECTED_MASTER:-}"
-  current_tested="$(git rev-parse -q --verify "$tested_ref" 2>/dev/null || true)"
-  first_parent="$(git rev-parse -q --verify "$newvalue^1" 2>/dev/null || true)"
-  second_parent="$(git rev-parse -q --verify "$newvalue^2" 2>/dev/null || true)"
-  landed_tree="$(git rev-parse -q --verify "$newvalue^{tree}" 2>/dev/null || true)"
-  tested_tree="$(git rev-parse -q --verify "$tested_sha^{tree}" 2>/dev/null || true)"
-  if [ -z "$tested_ref" ] || [ "$current_tested" != "$tested_sha" ] ||
-    [ "$oldvalue" != "$expected_master" ] || [ "$first_parent" != "$oldvalue" ] ||
-    [ "$second_parent" != "$tested_sha" ] || [ "$landed_tree" != "$tested_tree" ]; then
-    echo "forge: Workgraph merge no longer matches the current tested head and ancestry." >&2
-    exit 1
-  fi
+if [ "$repository" != "workgraph" ]; then
+  exit 0
+fi
+
+tested_ref="${FORGE_TESTED_REF:-}"
+tested_sha="${FORGE_TESTED_SHA:-}"
+expected_master="${FORGE_EXPECTED_MASTER:-}"
+state_dir="$(git config --local --get forge.stateDir 2>/dev/null || true)"
+if [[ "$tested_ref" != refs/heads/* ]] || [[ ! "$tested_sha" =~ ^[0-9a-f]{40}$ ]] ||
+  [[ ! "$expected_master" =~ ^[0-9a-f]{40}$ ]] || [ -z "$state_dir" ]; then
+  echo "forge: Workgraph master requires the strict merge gate." >&2
+  exit 1
+fi
+
+branch="${tested_ref#refs/heads/}"
+safe_branch="$(printf '%s' "$branch" | sed 's/[^A-Za-z0-9_.-]/-/g')"
+state_file="$state_dir/state/$safe_branch.state"
+pending_file="$state_dir/state/mirror-pending.state"
+state_sha="$(sed -n 's/^sha=//p' "$state_file" 2>/dev/null || true)"
+state_status="$(sed -n 's/^status=//p' "$state_file" 2>/dev/null || true)"
+pending_sha="$(sed -n 's/^sha=//p' "$pending_file" 2>/dev/null || true)"
+pending_previous="$(sed -n 's/^previous=//p' "$pending_file" 2>/dev/null || true)"
+current_tested="$(git rev-parse -q --verify "$tested_ref" 2>/dev/null || true)"
+first_parent="$(git rev-parse -q --verify "$newvalue^1" 2>/dev/null || true)"
+second_parent="$(git rev-parse -q --verify "$newvalue^2" 2>/dev/null || true)"
+landed_tree="$(git rev-parse -q --verify "$newvalue^{tree}" 2>/dev/null || true)"
+tested_tree="$(git rev-parse -q --verify "$tested_sha^{tree}" 2>/dev/null || true)"
+if [ "$current_tested" != "$tested_sha" ] || [ "$state_sha" != "$tested_sha" ] ||
+  [ "$state_status" != "pass" ] || [ "$oldvalue" != "$expected_master" ] ||
+  [ "$first_parent" != "$oldvalue" ] || [ "$second_parent" != "$tested_sha" ] ||
+  [ "$landed_tree" != "$tested_tree" ] || [ "$pending_sha" != "$newvalue" ] ||
+  [ "$pending_previous" != "$oldvalue" ]; then
+  echo "forge: Workgraph merge no longer matches the current tested head, ancestry, tree, and pending mirror." >&2
+  exit 1
 fi
 
 exit 0

@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Detach hook work without retaining Git receive-pack file descriptors.
+set -euo pipefail
+
+for path in /proc/self/fd/*; do
+  fd="${path##*/}"
+  if [[ "$fd" =~ ^[0-9]+$ ]] && [ "$fd" -gt 2 ]; then
+    eval "exec $fd>&-"
+  fi
+done
+exec setsid "$@"

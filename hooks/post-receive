@@ -19,7 +19,10 @@ while read -r old new ref; do
   branch="${ref#refs/heads/}"
 
   if [ "$new" = "$zero" ]; then
+    exec 7>"$FORGE_DIR/state.lock"
+    flock 7
     rm -f "$(state_file "$branch")" "$FORGE_DIR/reviews/$(sanitize "$branch").json"
+    flock -u 7
     echo "forge: cleared state for deleted branch $branch"
     continue
   fi
@@ -31,15 +34,16 @@ while read -r old new ref; do
       echo "forge: master advanced to $new; mirror starting in merge gate (log: $log)"
     else
       echo "forge: deploying $new (log: $log)"
-      setsid "$FORGE_BIN/forge-deploy" "$new" </dev/null >"$log" 2>&1 &
+      "$FORGE_BIN/forge-detach" "$FORGE_BIN/forge-deploy" "$new" </dev/null >"$log" 2>&1 &
     fi
   else
     log="$(ci_log_file "$branch" "$new")"
+    run_id="$(queue_ci_state "$branch" "$new" "$log")"
     echo "forge: ci queued for $branch@${new:0:12} (log: $log)"
-    setsid "$FORGE_BIN/forge-ci" "$branch" "$new" </dev/null >>"$log" 2>&1 &
+    "$FORGE_BIN/forge-detach" "$FORGE_BIN/forge-ci" "$branch" "$new" "$run_id" </dev/null >>"$log" 2>&1 &
     if [ "$ENABLE_REVIEW" -eq 1 ]; then
       review_log="$FORGE_DIR/logs/review-$(sanitize "$branch").log"
-      setsid "$FORGE_BIN/forge-review" "$branch" "$new" </dev/null >"$review_log" 2>&1 &
+      "$FORGE_BIN/forge-detach" "$FORGE_BIN/forge-review" "$branch" "$new" </dev/null >"$review_log" 2>&1 &
     fi
   fi
 done

@@ -28,13 +28,6 @@ trap cleanup EXIT
 rm -rf "$workdir"
 git clone -q --no-local "$BARE_REPO" "$workdir"
 git -C "$workdir" checkout -q "$sha"
-mkdir -p "$workdir/.forge-ci"
-cat >"$workdir/.forge-ci/run.sh" <<GUEST
-set -euo pipefail
-cd /host-repo
-[ "\$(git rev-parse HEAD)" = "$sha" ]
-nix develop -c just pre-merge
-GUEST
 
 cd "$workdir"
 echo "forge-workgraph-ci-vm: booting fresh QEMU VM for $sha on $(hostname)"
@@ -42,13 +35,13 @@ echo "forge-workgraph-ci-vm: nix develop -c just pre-merge"
 
 # `v up` changes global session links, so hold the shared boot lock until the
 # guest is ready. No cache image: each run gets a fresh VM disk.
-exec 9>"$FORGE_DIR/vm-boot.lock"
+exec 9>"$V_BOOT_LOCK"
 flock 9
-up_out="$("$V_BIN" up workgraph-ci --local --no-ssh --no-tmux-window --mem "$WORKGRAPH_VM_MEM")"
+up_out="$("$V_BIN" up workgraph-ci --qemu --no-prewarm-devshell --local --no-ssh --no-tmux-window --mem "$WORKGRAPH_VM_MEM")"
 echo "$up_out"
 vm_id="$(echo "$up_out" | awk 'NF {last=$0} END {print last}')"
 [ -n "$vm_id" ] || { echo "forge-workgraph-ci-vm: VM runner returned no id" >&2; exit 1; }
 "$V_BIN" exec "$vm_id" -- "$GUEST_READY"
 flock -u 9
 
-"$V_BIN" exec "$vm_id" -- "bash /host-repo/.forge-ci/run.sh"
+"$V_BIN" exec "$vm_id" -- "cd /host-repo && test \"\$(git rev-parse HEAD)\" = $sha && exec nix develop -c just pre-merge"

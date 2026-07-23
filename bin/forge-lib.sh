@@ -5,11 +5,23 @@
 # /run/wrappers/bin first: that's where NixOS keeps setuid binaries (sudo).
 export PATH="/run/wrappers/bin:/etc/profiles/per-user/$USER/bin:/run/current-system/sw/bin:$PATH"
 
-# A bare repo records its narrow forge registration in local git config.
-# Read it before clearing the hook environment. Direct CLI use defaults to
-# Jiggy unless FORGE_REPOSITORY selects Workgraph.
-hook_repository="$(git config --local --get forge.repository 2>/dev/null || true)"
-repository_registration="${FORGE_REPOSITORY:-${hook_repository:-jiggy}}"
+# In hooks, the bare repo registration and paths are authoritative. Direct
+# commands may select a repository through their environment.
+hook_context=0
+hook_repository=""
+hook_forge_dir=""
+hook_bare_repo=""
+if [ -n "${GIT_DIR:-}" ] && [ "$(git rev-parse --is-bare-repository 2>/dev/null || true)" = "true" ]; then
+  hook_context=1
+  hook_repository="$(git config --local --get forge.repository 2>/dev/null || true)"
+  hook_forge_dir="$(git config --local --get forge.stateDir 2>/dev/null || true)"
+  hook_bare_repo="$(git rev-parse --absolute-git-dir)"
+fi
+if [ "$hook_context" -eq 1 ] && [ -n "$hook_repository" ]; then
+  repository_registration="$hook_repository"
+else
+  repository_registration="${FORGE_REPOSITORY:-jiggy}"
+fi
 caller_forge_dir="${FORGE_DIR:-}"
 caller_bare_repo="${FORGE_BARE_REPO:-}"
 
@@ -27,8 +39,13 @@ FORGE_REPOSITORY="$repository_registration"
 
 case "$FORGE_REPOSITORY" in
   jiggy)
-    FORGE_DIR="${FORGE_DIR:-$HOME/forge}"
-    BARE_REPO="${FORGE_BARE_REPO:-$HOME/git/jiggy.git}"
+    if [ "$hook_context" -eq 1 ]; then
+      FORGE_DIR="${hook_forge_dir:-$HOME/forge}"
+      BARE_REPO="$hook_bare_repo"
+    else
+      FORGE_DIR="${FORGE_DIR:-$HOME/forge}"
+      BARE_REPO="${FORGE_BARE_REPO:-$HOME/git/jiggy.git}"
+    fi
     CI_KIND="jiggy"
     ENABLE_REVIEW=1
     MIRROR_REQUIRED=0
@@ -36,8 +53,13 @@ case "$FORGE_REPOSITORY" in
     DEPLOY_PATH="${FORGE_DEPLOY_PATH:-}"
     ;;
   workgraph)
-    FORGE_DIR="${FORGE_WORKGRAPH_DIR:-${caller_forge_dir:-$HOME/forge-workgraph}}"
-    BARE_REPO="${FORGE_WORKGRAPH_BARE_REPO:-${caller_bare_repo:-$HOME/git/workgraph.git}}"
+    if [ "$hook_context" -eq 1 ]; then
+      FORGE_DIR="${hook_forge_dir:-$HOME/forge-workgraph}"
+      BARE_REPO="$hook_bare_repo"
+    else
+      FORGE_DIR="${FORGE_WORKGRAPH_DIR:-${caller_forge_dir:-$HOME/forge-workgraph}}"
+      BARE_REPO="${FORGE_WORKGRAPH_BARE_REPO:-${caller_bare_repo:-$HOME/git/workgraph.git}}"
+    fi
     CI_KIND="workgraph"
     ENABLE_REVIEW=0
     MIRROR_REQUIRED=1
@@ -52,6 +74,7 @@ case "$FORGE_REPOSITORY" in
 esac
 
 V_BIN="${FORGE_V_BIN:-$HOME/configs/bin/v}"
+V_BOOT_LOCK="$HOME/forge-vm-boot.lock"
 REVIEW_VM_MEM="${FORGE_REVIEW_VM_MEM:-2G}"
 CI_FAST_COMMAND="${FORGE_CI_FAST_COMMAND:-bash scripts/ci/npm_ci_cached.sh && just ci-fast}"
 CI_BROWSER_COMMAND="${FORGE_CI_BROWSER_COMMAND:-bash scripts/ci/npm_ci_cached.sh && just ci-browser}"
@@ -97,8 +120,10 @@ deploy_log_file() {
   fi
 }
 
-_write_state_file() { # _write_state_file <file> <branch> <sha> <status> <log> [started]
-  local file="$1" branch="$2" sha="$3" status="$4" log="$5" started="${6:-}"
+MIRROR_PENDING_FILE="$FORGE_DIR/state/mirror-pending.state"
+
+_write_state_file() { # _write_state_file <file> <branch> <sha> <status> <log> [started] [run-id]
+  local file="$1" branch="$2" sha="$3" status="$4" log="$5" started="${6:-}" run_id="${7:-}"
   {
     echo "repository=$FORGE_REPOSITORY"
     echo "branch=$branch"
@@ -106,6 +131,7 @@ _write_state_file() { # _write_state_file <file> <branch> <sha> <status> <log> [
     echo "status=$status"
     echo "log=$log"
     [ -z "$started" ] || echo "started=$started"
+    [ -z "$run_id" ] || echo "run_id=$run_id"
     echo "updated=$(date +%s)"
   } >"$file.tmp"
   mv "$file.tmp" "$file"
@@ -117,27 +143,68 @@ write_state() {
   _write_state_file "$(state_file "$branch")" "$branch" "$sha" "$status" "$log" "$started"
 }
 
-# Record every Workgraph result by full commit id. Publish branch state only
-# while that commit is still its head, so a late stale job cannot hide newer CI.
-# Prints the status actually recorded.
-write_ci_state() {
-  local branch="$1" sha="$2" status="$3" log="$4" started="${5:-}"
-  local head actual_status="$status" commit_file
+# Queue before post-receive starts background work. The run id distinguishes
+# repeated updates to the same commit, including A -> B -> A.
+queue_ci_state() {
+  local branch="$1" sha="$2" log="$3" run_id head status="queued"
+  run_id="$(date +%s%N)-$$-$RANDOM"
   exec 7>"$FORGE_DIR/state.lock"
   flock 7
   head="$(git -C "$BARE_REPO" rev-parse -q --verify "refs/heads/$branch" 2>/dev/null || true)"
-  if [ "$head" != "$sha" ]; then
+  [ "$head" = "$sha" ] || status="superseded"
+  if [ "$FORGE_REPOSITORY" = "workgraph" ]; then
+    mkdir -p "$FORGE_DIR/state/commits"
+    _write_state_file "$(commit_state_file "$sha")" "$branch" "$sha" "$status" "$log" "" "$run_id"
+  fi
+  if [ "$status" = "queued" ]; then
+    _write_state_file "$(state_file "$branch")" "$branch" "$sha" "$status" "$log" "" "$run_id"
+  fi
+  printf '%s\n' "$run_id"
+}
+
+# Record a result only while both the commit and queued run still match.
+write_ci_state() {
+  local branch="$1" sha="$2" status="$3" log="$4" started="${5:-}" run_id="${6:-}"
+  local head state state_sha state_run actual_status="$status" commit_file
+  exec 7>"$FORGE_DIR/state.lock"
+  flock 7
+  head="$(git -C "$BARE_REPO" rev-parse -q --verify "refs/heads/$branch" 2>/dev/null || true)"
+  state="$(read_state "$branch" || true)"
+  state_sha="$(printf '%s\n' "$state" | sed -n 's/^sha=//p')"
+  state_run="$(printf '%s\n' "$state" | sed -n 's/^run_id=//p')"
+  if [ "$head" != "$sha" ] || [ -z "$run_id" ] || [ "$state_sha" != "$sha" ] || [ "$state_run" != "$run_id" ]; then
     actual_status="superseded"
   fi
   if [ "$FORGE_REPOSITORY" = "workgraph" ]; then
     mkdir -p "$FORGE_DIR/state/commits"
     commit_file="$(commit_state_file "$sha")"
-    _write_state_file "$commit_file" "$branch" "$sha" "$actual_status" "$log" "$started"
+    _write_state_file "$commit_file" "$branch" "$sha" "$actual_status" "$log" "$started" "$run_id"
   fi
-  if [ "$head" = "$sha" ]; then
-    write_state "$branch" "$sha" "$actual_status" "$log" "$started"
+  if [ "$actual_status" != "superseded" ]; then
+    _write_state_file "$(state_file "$branch")" "$branch" "$sha" "$actual_status" "$log" "$started" "$run_id"
   fi
   printf '%s\n' "$actual_status"
+}
+
+mark_mirror_pending() { # mark_mirror_pending <new-master> <old-master>
+  local sha="$1" previous="$2"
+  {
+    echo "repository=workgraph"
+    echo "sha=$sha"
+    echo "previous=$previous"
+    echo "updated=$(date +%s)"
+  } >"$MIRROR_PENDING_FILE.tmp"
+  mv "$MIRROR_PENDING_FILE.tmp" "$MIRROR_PENDING_FILE"
+}
+
+pending_mirror_sha() {
+  [ -f "$MIRROR_PENDING_FILE" ] && sed -n 's/^sha=//p' "$MIRROR_PENDING_FILE"
+}
+
+clear_mirror_pending() { # clear_mirror_pending <sha>
+  local sha="$1" pending
+  pending="$(pending_mirror_sha || true)"
+  [ -z "$pending" ] || [ "$pending" != "$sha" ] || rm -f "$MIRROR_PENDING_FILE"
 }
 
 read_state() {

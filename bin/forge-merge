@@ -25,6 +25,11 @@ fi
 if [ "$FORGE_REPOSITORY" = "workgraph" ]; then
   exec 8>"$FORGE_DIR/merge.lock"
   flock 8
+  pending="$(pending_mirror_sha || true)"
+  if [ -n "$pending" ]; then
+    echo "forge-merge: Workgraph master ${pending:0:12} still has a pending GitHub mirror; run forge-retry-mirror" >&2
+    exit 1
+  fi
 fi
 
 head="$(git -C "$BARE_REPO" rev-parse -q --verify "refs/heads/$branch" 2>/dev/null || true)"
@@ -104,12 +109,20 @@ fi
 git merge --no-ff -q -m "merge: $branch (forge)" "origin/$branch"
 merge_sha="$(git rev-parse HEAD)"
 if [ "$FORGE_REPOSITORY" = "workgraph" ]; then
-  FORGE_MERGE=1 \
-    FORGE_STRICT_MERGE=1 \
+  expected_master="$(git rev-parse origin/master)"
+  mark_mirror_pending "$merge_sha" "$expected_master"
+  if ! FORGE_MERGE=1 \
     FORGE_TESTED_REF="refs/heads/$branch" \
     FORGE_TESTED_SHA="$head" \
-    FORGE_EXPECTED_MASTER="$(git rev-parse origin/master)" \
-    git push -q origin master
+    FORGE_EXPECTED_MASTER="$expected_master" \
+    git push -q origin master; then
+    current_master="$(git -C "$BARE_REPO" rev-parse -q --verify refs/heads/master)"
+    if [ "$current_master" = "$expected_master" ]; then
+      clear_mirror_pending "$merge_sha"
+    fi
+    echo "forge-merge: canonical master update failed" >&2
+    exit 1
+  fi
 else
   FORGE_MERGE=1 git push -q origin master
 fi

@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Retry or reconcile a pending Workgraph GitHub mirror.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+# shellcheck source=./forge-lib.sh
+source "$SCRIPT_DIR/forge-lib.sh"
+
+if [ "$FORGE_REPOSITORY" != "workgraph" ]; then
+  echo "forge-retry-mirror: only Workgraph has a required mirror" >&2
+  exit 2
+fi
+
+exec 8>"$FORGE_DIR/merge.lock"
+flock 8
+pending="$(pending_mirror_sha || true)"
+if [ -z "$pending" ]; then
+  echo "forge-retry-mirror: no pending mirror"
+  exit 0
+fi
+
+previous="$(sed -n 's/^previous=//p' "$MIRROR_PENDING_FILE")"
+current="$(git -C "$BARE_REPO" rev-parse -q --verify refs/heads/master)"
+if [ "$current" = "$previous" ]; then
+  clear_mirror_pending "$pending"
+  echo "forge-retry-mirror: cleared an unadvanced pending update ${pending:0:12}"
+  exit 0
+fi
+if [ "$current" != "$pending" ]; then
+  echo "forge-retry-mirror: pending ${pending:0:12} does not match master ${current:0:12}" >&2
+  exit 1
+fi
+
+log="$(deploy_log_file "$pending")"
+"$SCRIPT_DIR/forge-deploy" "$pending" 2>&1 | tee "$log"
+echo "forge-retry-mirror: mirrored ${pending:0:12}"

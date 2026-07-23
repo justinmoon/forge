@@ -29,6 +29,7 @@ git -C "$BARE_REPO" symbolic-ref HEAD refs/heads/master
 git -C "$BARE_REPO" config receive.autoGC false
 git -C "$BARE_REPO" config maintenance.auto false
 git -C "$BARE_REPO" config forge.repository "$FORGE_REPOSITORY"
+git -C "$BARE_REPO" config forge.stateDir "$FORGE_DIR"
 
 if git -C "$BARE_REPO" remote get-url github >/dev/null 2>&1; then
   git -C "$BARE_REPO" remote set-url github "$github_url"
@@ -38,6 +39,10 @@ fi
 
 ln -sfn "$SCRIPT_DIR/hooks/update" "$BARE_REPO/hooks/update"
 ln -sfn "$SCRIPT_DIR/hooks/post-receive" "$BARE_REPO/hooks/post-receive"
+
+if [ "$FORGE_REPOSITORY" = "workgraph" ]; then
+  "$SCRIPT_DIR/bin/forge-retry-mirror"
+fi
 
 echo "forge-setup: done ($FORGE_REPOSITORY)"
 echo "forge-setup: mac remote: compute:git/$FORGE_REPOSITORY.git"

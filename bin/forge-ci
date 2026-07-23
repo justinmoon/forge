@@ -10,10 +10,14 @@ source "$SCRIPT_DIR/forge-lib.sh"
 
 branch="$1"
 sha="$2"
+run_id="${3:-}"
 short="${sha:0:12}"
 log="$(ci_log_file "$branch" "$sha")"
 started="$(date +%s)"
 finished=0
+if [ -z "$run_id" ]; then
+  run_id="$(queue_ci_state "$branch" "$sha" "$log")"
+fi
 if [ "$FORGE_REPOSITORY" = "workgraph" ]; then
   exec >>"$log" 2>&1
   echo "forge-ci: repository=workgraph branch=$branch sha=$sha"
@@ -23,12 +27,12 @@ finish() {
   local status="$1" actual
   [ "$finished" -eq 0 ] || return 0
   finished=1
-  actual="$(write_ci_state "$branch" "$sha" "$status" "$log" "$started")"
+  actual="$(write_ci_state "$branch" "$sha" "$status" "$log" "$started" "$run_id")"
   echo "forge-ci: $branch@$short -> $actual ($(($(date +%s) - started))s)"
 }
 trap 'finish "error"' ERR
 
-initial="$(write_ci_state "$branch" "$sha" "running" "$log" "$started")"
+initial="$(write_ci_state "$branch" "$sha" "running" "$log" "$started" "$run_id")"
 if [ "$initial" = "superseded" ]; then
   finished=1
   echo "forge-ci: $branch@$short -> superseded before start"
