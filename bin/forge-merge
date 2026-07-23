@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# Merge a branch into master through the forge gate.
+# Merge a branch through the forge gate.
 # Usage: forge-merge <branch> [--force]
-# Requires green CI for the branch's current head unless --force is given.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
@@ -15,43 +14,63 @@ if [ -n "$force" ] && [ "$force" != "--force" ]; then
   echo "usage: forge-merge <branch> [--force]" >&2
   exit 2
 fi
-if [ "$FORGE_REPOSITORY" = "workgraph" ] && [ -n "$force" ]; then
-  echo "forge-merge: Workgraph does not allow bypassing its CI gate" >&2
-  exit 1
-fi
 
-# Keep the tested-head check, master ancestry check, ref update, and required
-# Workgraph mirror in one serial section.
 if [ "$FORGE_REPOSITORY" = "workgraph" ]; then
+  [ -z "$force" ] || { echo "forge-merge: Workgraph does not allow bypassing its CI gate" >&2; exit 1; }
+  [ "$branch" != "master" ] || { echo "forge-merge: choose a topic branch" >&2; exit 1; }
+
   exec 8>"$FORGE_DIR/merge.lock"
   flock 8
-  pending="$(pending_mirror_sha || true)"
-  if [ -n "$pending" ]; then
-    echo "forge-merge: Workgraph master ${pending:0:12} still has a pending GitHub mirror; run forge-retry-mirror" >&2
+  master="$(git -C "$BARE_REPO" rev-parse -q --verify refs/heads/master 2>/dev/null || true)"
+  head="$(git -C "$BARE_REPO" rev-parse -q --verify "refs/heads/$branch" 2>/dev/null || true)"
+  [ -n "$master" ] || { echo "forge-merge: Workgraph has no master" >&2; exit 1; }
+  [ -n "$head" ] || { echo "forge-merge: no such branch: $branch" >&2; exit 1; }
+
+  status="$(trusted_gate_status "$head")"
+  if [ "$status" != "pass" ]; then
+    echo "forge-merge: $WORKGRAPH_GATE_ID for ${head:0:12} is '${status:-untested}', not 'pass'" >&2
     exit 1
   fi
+  if ! git -C "$BARE_REPO" merge-base --is-ancestor "$master" "$head"; then
+    echo "forge-merge: master is not in tested commit ${head:0:12}; update the topic and rerun CI" >&2
+    exit 1
+  fi
+
+  # Record mirror work before changing canonical master. If the ref transaction
+  # aborts, remove this candidate; if mirroring fails after commit, keep it.
+  mark_mirror_pending "$head" "$master"
+  if [ -n "${FORGE_TEST_BEFORE_REF_TRANSACTION:-}" ]; then
+    "$FORGE_TEST_BEFORE_REF_TRANSACTION" "$BARE_REPO" "$master" "$head" "$branch"
+  fi
+  if ! {
+    printf 'start\nupdate refs/heads/master %s %s\nverify refs/heads/%s %s\nprepare\ncommit\n' \
+      "$head" "$master" "$branch" "$head" |
+      git -C "$BARE_REPO" update-ref --stdin
+  }; then
+    clear_mirror_pending "$head"
+    echo "forge-merge: refs moved during the atomic Workgraph merge; retry from current refs" >&2
+    exit 1
+  fi
+
+  log="$(deploy_log_file "$head")"
+  if "$SCRIPT_DIR/forge-deploy" "$head" 2>&1 | tee "$log"; then
+    echo "forge-merge: fast-forwarded master to $branch (${head:0:12}) and mirrored GitHub"
+  else
+    echo "forge-merge: fast-forwarded master to $branch (${head:0:12}); GitHub mirror remains pending" >&2
+  fi
+  # Canonical merge success does not depend on mirror availability.
+  exit 0
 fi
 
+# Jiggy keeps its existing branch-state gate and no-ff merge behavior.
 head="$(git -C "$BARE_REPO" rev-parse -q --verify "refs/heads/$branch" 2>/dev/null || true)"
 [ -n "$head" ] || { echo "forge-merge: no such branch: $branch" >&2; exit 1; }
-
 if [ "$force" != "--force" ]; then
   state="$(read_state "$branch" || true)"
-  state_repository="$(echo "$state" | sed -n 's/^repository=//p')"
-  state_branch="$(echo "$state" | sed -n 's/^branch=//p')"
-  status="$(echo "$state" | sed -n 's/^status=//p')"
-  state_sha="$(echo "$state" | sed -n 's/^sha=//p')"
-  if [ "$FORGE_REPOSITORY" = "workgraph" ] &&
-    { [ "$state_repository" != "$FORGE_REPOSITORY" ] || [ "$state_branch" != "$branch" ]; }; then
-    echo "forge-merge: CI state identity does not match Workgraph branch $branch" >&2
-    exit 1
-  fi
+  status="$(printf '%s\n' "$state" | sed -n 's/^status=//p')"
+  state_sha="$(printf '%s\n' "$state" | sed -n 's/^sha=//p')"
   if [ "$status" != "pass" ]; then
-    if [ "$FORGE_REPOSITORY" = "workgraph" ]; then
-      echo "forge-merge: CI for $branch is '$status', not 'pass'" >&2
-    else
-      echo "forge-merge: CI for $branch is '$status', not 'pass' (use --force to override)" >&2
-    fi
+    echo "forge-merge: CI for $branch is '$status', not 'pass' (use --force to override)" >&2
     exit 1
   fi
   if [ "$state_sha" != "$head" ]; then
@@ -59,22 +78,14 @@ if [ "$force" != "--force" ]; then
     exit 1
   fi
 fi
-
-# The tested tree must be the landed tree: if master advanced past this
-# branch since its CI ran, the merge result was never tested (a textually
-# clean merge can still be semantically broken). Re-land on top of master.
 if ! git -C "$BARE_REPO" merge-base --is-ancestor master "$head"; then
-  if [ "${2:-}" = "--force" ]; then
+  if [ "$force" = "--force" ]; then
     echo "forge-merge: WARNING master advanced past $branch; merging anyway (--force)" >&2
   else
     echo "forge-merge: master has advanced past $branch; merge master into the branch and re-land (or --force)" >&2
     exit 1
   fi
 fi
-
-# Refuse before touching the workdir if the merge would conflict. merge-tree
-# merges in memory (no worktree, no index), so a doomed merge leaves nothing
-# behind.
 if ! git -C "$BARE_REPO" merge-tree --write-tree master "$head" >/dev/null; then
   echo "forge-merge: $branch conflicts with master; merge master into the branch, resolve, and re-land" >&2
   exit 1
@@ -86,57 +97,13 @@ if [ ! -d "$workdir/.git" ]; then
   git -C "$workdir" config user.name "Jiggy Forge"
   git -C "$workdir" config user.email "forge@compute"
 fi
-
 cd "$workdir"
 git fetch -q --prune origin
-# Clear any mid-merge state a crashed or interrupted run left behind;
-# checkout refuses to switch branches over unresolved conflict entries.
 git reset -q --hard
 git checkout -q master
 git reset -q --hard origin/master
-
-# Refuse if the branch head moved between our check and the merge.
 current="$(git rev-parse -q --verify "origin/$branch")"
-if [ "$current" != "$head" ]; then
-  echo "forge-merge: branch moved during merge; retry" >&2
-  exit 1
-fi
-# Recheck against the master fetched inside this merge attempt. If master
-# moved after the first gate check, only an ancestor already in the tested
-# head remains safe to land.
-if ! git merge-base --is-ancestor origin/master "$head"; then
-  if [ "$force" = "--force" ]; then
-    echo "forge-merge: WARNING master moved beyond tested ancestry; merging anyway (--force)" >&2
-  else
-    echo "forge-merge: master moved beyond tested ancestry; re-land and rerun CI" >&2
-    exit 1
-  fi
-fi
-
+[ "$current" = "$head" ] || { echo "forge-merge: branch moved during merge; retry" >&2; exit 1; }
 git merge --no-ff -q -m "merge: $branch (forge)" "origin/$branch"
-merge_sha="$(git rev-parse HEAD)"
-if [ "$FORGE_REPOSITORY" = "workgraph" ]; then
-  expected_master="$(git rev-parse origin/master)"
-  mark_mirror_pending "$merge_sha" "$expected_master"
-  if ! FORGE_MERGE=1 \
-    FORGE_TESTED_REF="refs/heads/$branch" \
-    FORGE_TESTED_SHA="$head" \
-    FORGE_EXPECTED_MASTER="$expected_master" \
-    git push -q origin master; then
-    current_master="$(git -C "$BARE_REPO" rev-parse -q --verify refs/heads/master)"
-    if [ "$current_master" = "$expected_master" ]; then
-      clear_mirror_pending "$merge_sha"
-    fi
-    echo "forge-merge: canonical master update failed" >&2
-    exit 1
-  fi
-else
-  FORGE_MERGE=1 git push -q origin master
-fi
-if [ "$FORGE_REPOSITORY" = "workgraph" ]; then
-  log="$(deploy_log_file "$merge_sha")"
-  "$SCRIPT_DIR/forge-deploy" "$merge_sha" 2>&1 | tee "$log"
-  echo "forge-merge: merged $branch (${head:0:12}) into master and mirrored ${merge_sha:0:12}"
-else
-  echo "forge-merge: merged $branch (${head:0:12}) into master; deploy starting"
-fi
+FORGE_MERGE=1 git push -q origin master
+echo "forge-merge: merged $branch (${head:0:12}) into master; deploy starting"

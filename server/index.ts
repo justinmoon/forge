@@ -125,7 +125,6 @@ const STATUS_COLOR: Record<string, string> = {
   fail: "#cf222e",
   error: "#cf222e",
   running: "#bf8700",
-  superseded: "#6e7781",
 };
 
 function statusBadge(status: string): string {

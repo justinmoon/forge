@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Run CI for a branch head inside microVMs on compute. The coordinator,
-# canonical repository, VM runner, state, and logs all live on this host.
+# Run CI for an exact commit. Workgraph authorization is content-addressed by
+# gate id + full commit SHA; branch state is advisory only.
 # Usage: forge-ci <branch> <sha>
 set -euo pipefail
 
@@ -8,36 +8,47 @@ SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 # shellcheck source=./forge-lib.sh
 source "$SCRIPT_DIR/forge-lib.sh"
 
-branch="$1"
-sha="$2"
-run_id="${3:-}"
+branch="${1:-}"
+sha="${2:-}"
+if [ -z "$branch" ] || [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+  echo "usage: forge-ci <branch> <40-character-sha>" >&2
+  exit 2
+fi
 short="${sha:0:12}"
 log="$(ci_log_file "$branch" "$sha")"
 started="$(date +%s)"
 finished=0
-if [ -z "$run_id" ]; then
-  run_id="$(queue_ci_state "$branch" "$sha" "$log")"
-fi
+
 if [ "$FORGE_REPOSITORY" = "workgraph" ]; then
   exec >>"$log" 2>&1
-  echo "forge-ci: repository=workgraph branch=$branch sha=$sha"
+  echo "forge-ci: repository=workgraph gate=$WORKGRAPH_GATE_ID branch=$branch sha=$sha"
+  # One VM run per content identity. A concurrent or repeated push waits, then
+  # reuses the trusted pass written by the first run.
+  exec 8>"$FORGE_DIR/ci/$WORKGRAPH_GATE_ID-$sha.lock"
+  flock 8
+  if [ "$(trusted_gate_status "$sha")" = "pass" ]; then
+    write_current_branch_state "$branch" "$sha" "pass" "$log" "$started"
+    echo "forge-ci: reused $WORKGRAPH_GATE_ID@$sha"
+    exit 0
+  fi
 fi
 
 finish() {
-  local status="$1" actual
+  local status="$1"
   [ "$finished" -eq 0 ] || return 0
   finished=1
-  actual="$(write_ci_state "$branch" "$sha" "$status" "$log" "$started" "$run_id")"
-  echo "forge-ci: $branch@$short -> $actual ($(($(date +%s) - started))s)"
+  if [ "$FORGE_REPOSITORY" = "workgraph" ]; then
+    write_gate_state "$sha" "$status" "$log" "$started"
+  fi
+  write_current_branch_state "$branch" "$sha" "$status" "$log" "$started"
+  echo "forge-ci: $branch@$short -> $status ($(($(date +%s) - started))s)"
 }
-trap 'finish "error"' ERR
+trap 'finish "fail"' ERR
 
-initial="$(write_ci_state "$branch" "$sha" "running" "$log" "$started" "$run_id")"
-if [ "$initial" = "superseded" ]; then
-  finished=1
-  echo "forge-ci: $branch@$short -> superseded before start"
-  exit 0
+if [ "$FORGE_REPOSITORY" = "workgraph" ]; then
+  write_gate_state "$sha" "running" "$log" "$started"
 fi
+write_current_branch_state "$branch" "$sha" "running" "$log" "$started"
 echo "forge-ci: $branch@$short starting ($(date))"
 
 rc=0

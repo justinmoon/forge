@@ -29,12 +29,16 @@ FORGE_REPOSITORY=workgraph bin/forge-merge my-branch
 ```
 
 Its branch gate boots a fresh QEMU agent-vm and runs only
-`nix develop -c just pre-merge` at the pushed commit. Workgraph has no review
-UI or deploy callback. A passing merge mirrors `master` to GitHub; the forge
-remains the development ingress. If that push fails, the forge blocks the next
-merge until `FORGE_REPOSITORY=workgraph bin/forge-retry-mirror` succeeds.
-`./setup.sh workgraph` also runs this retry, so host activation can use the
-existing setup call.
+`nix develop -c just pre-merge` at the pushed commit. A trusted result belongs
+to the explicit gate ID and full commit SHA, so repeat pushes reuse the same
+pass. Workgraph merges fast-forward `master` to that tested commit in an atomic
+ref transaction. Branch state is advisory and never authorizes a merge.
+
+Workgraph has no review UI or deploy callback. GitHub remains an output mirror,
+not development ingress. Mirror failure does not undo or reject a canonical
+merge; durable pending state can be retried with
+`FORGE_REPOSITORY=workgraph bin/forge-retry-mirror`. `./setup.sh workgraph`
+also runs this retry, so host activation can use the existing setup call.
 
 ## Runtime layout
 
@@ -42,8 +46,9 @@ existing setup call.
 - `~/forge/state`: Jiggy branch and deploy state
 - `~/forge/logs`: Jiggy CI, review, and deploy logs
 - `~/git/workgraph.git`: Workgraph canonical bare repository
-- `~/forge-workgraph/state`: Workgraph branch state and commit-named CI records
-- `~/forge-workgraph/logs`: Workgraph full-commit CI and mirror logs
+- `~/forge-workgraph/state/gates/<gate-id>/<sha>.state`: trusted Workgraph CI results
+- `~/forge-workgraph/state`: advisory branch and pending-mirror state
+- `~/forge-workgraph/logs`: gate-and-commit CI and mirror logs
 - `~/forge/reviews`, `~/forge/chats`: review artifacts
 - `~/forge/vm-cache`: persistent CI lane disks
 

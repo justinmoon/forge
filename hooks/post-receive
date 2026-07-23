@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# Bare-repo post-receive hook: wake the forge. Branch pushes start CI in a
-# microVM; master updates (which only the merge gate produces) deploy.
-# Work is detached with setsid + closed fds so the push returns immediately.
+# Bare-repo post-receive hook: branch pushes start content-addressed CI;
+# Jiggy master updates start its existing detached deploy.
 set -euo pipefail
 
 HOOK_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
@@ -10,8 +9,6 @@ FORGE_BIN="$(cd "$(dirname "$HOOK_PATH")/../bin" && pwd)"
 source "$FORGE_BIN/forge-lib.sh"
 
 zero="0000000000000000000000000000000000000000"
-# Same receive-pack parent as update; tests may preserve it through a wrapper.
-receive_id="${FORGE_RECEIVE_ID:-$PPID}"
 
 while read -r old new ref; do
   case "$ref" in
@@ -21,81 +18,30 @@ while read -r old new ref; do
   branch="${ref#refs/heads/}"
 
   if [ "$new" = "$zero" ]; then
-    exec 7>"$FORGE_DIR/state.lock"
-    flock 7
-    if [ "$FORGE_REPOSITORY" = "workgraph" ]; then
-      queue_file="$(receive_queue_file "$branch" "$receive_id")"
-      queue="$(cat "$queue_file" 2>/dev/null || true)"
-      state="$(read_state "$branch" || true)"
-      queue_run="$(printf '%s\n' "$queue" | sed -n 's/^run_id=//p')"
-      state_run="$(printf '%s\n' "$state" | sed -n 's/^run_id=//p')"
-      for identity in repository branch sha old_sha status; do
-        queue_value="$(printf '%s\n' "$queue" | sed -n "s/^$identity=//p")"
-        state_value="$(printf '%s\n' "$state" | sed -n "s/^$identity=//p")"
-        [ "$queue_value" = "$state_value" ] || queue_run=""
-      done
-      if [ "$(printf '%s\n' "$queue" | sed -n 's/^repository=//p')" != "workgraph" ] ||
-        [ "$(printf '%s\n' "$queue" | sed -n 's/^branch=//p')" != "$branch" ] ||
-        [ "$(printf '%s\n' "$queue" | sed -n 's/^sha=//p')" != "$zero" ] ||
-        [ "$(printf '%s\n' "$queue" | sed -n 's/^old_sha=//p')" != "$old" ] ||
-        [ "$(printf '%s\n' "$queue" | sed -n 's/^status=//p')" != "deleting" ] ||
-        [ -z "$queue_run" ] || [ "$queue_run" != "$state_run" ]; then
-        echo "forge: deletion for $branch has no matching pre-publication state; leaving state fail-closed" >&2
-        exit 1
-      fi
-      rm -f "$queue_file"
-    fi
     rm -f "$(state_file "$branch")" "$FORGE_DIR/reviews/$(sanitize "$branch").json"
-    flock -u 7
-    echo "forge: cleared state for deleted branch $branch"
+    echo "forge: cleared advisory state for deleted branch $branch"
     continue
   fi
 
   if [ "$branch" = "master" ]; then
-    log="$(deploy_log_file "$new")"
     if [ "$FORGE_REPOSITORY" = "workgraph" ]; then
-      # forge-merge mirrors Workgraph synchronously and reports failure.
-      echo "forge: master advanced to $new; mirror starting in merge gate (log: $log)"
+      # Network master pushes are rejected. forge-merge updates the canonical
+      # ref atomically and handles mirror state itself.
+      echo "forge: unexpected Workgraph master update $new" >&2
     else
+      log="$(deploy_log_file "$new")"
       echo "forge: deploying $new (log: $log)"
       "$FORGE_BIN/forge-detach" "$FORGE_BIN/forge-deploy" "$new" </dev/null >"$log" 2>&1 &
     fi
-  else
-    log="$(ci_log_file "$branch" "$new")"
-    if [ "$FORGE_REPOSITORY" = "workgraph" ]; then
-      exec 7>"$FORGE_DIR/state.lock"
-      flock 7
-      queue_file="$(receive_queue_file "$branch" "$receive_id")"
-      queue="$(cat "$queue_file" 2>/dev/null || true)"
-      state="$(read_state "$branch" || true)"
-      queue_run="$(printf '%s\n' "$queue" | sed -n 's/^run_id=//p')"
-      state_run="$(printf '%s\n' "$state" | sed -n 's/^run_id=//p')"
-      for identity in repository branch sha old_sha status; do
-        queue_value="$(printf '%s\n' "$queue" | sed -n "s/^$identity=//p")"
-        state_value="$(printf '%s\n' "$state" | sed -n "s/^$identity=//p")"
-        [ "$queue_value" = "$state_value" ] || queue_run=""
-      done
-      if [ "$(printf '%s\n' "$queue" | sed -n 's/^repository=//p')" != "workgraph" ] ||
-        [ "$(printf '%s\n' "$queue" | sed -n 's/^branch=//p')" != "$branch" ] ||
-        [ "$(printf '%s\n' "$queue" | sed -n 's/^sha=//p')" != "$new" ] ||
-        [ "$(printf '%s\n' "$queue" | sed -n 's/^old_sha=//p')" != "$old" ] ||
-        [ "$(printf '%s\n' "$queue" | sed -n 's/^status=//p')" != "queued" ] ||
-        [ -z "$queue_run" ] || [ "$queue_run" != "$state_run" ]; then
-        echo "forge: $branch@$new has no matching pre-publication CI run; leaving state fail-closed" >&2
-        exit 1
-      fi
-      run_id="$queue_run"
-      rm -f "$queue_file"
-      flock -u 7
-    else
-      run_id="$(queue_ci_state "$branch" "$new" "$log")"
-    fi
-    echo "forge: ci queued for $branch@${new:0:12} (log: $log)"
-    "$FORGE_BIN/forge-detach" "$FORGE_BIN/forge-ci" "$branch" "$new" "$run_id" </dev/null >>"$log" 2>&1 &
-    if [ "$ENABLE_REVIEW" -eq 1 ]; then
-      review_log="$FORGE_DIR/logs/review-$(sanitize "$branch").log"
-      "$FORGE_BIN/forge-detach" "$FORGE_BIN/forge-review" "$branch" "$new" </dev/null >"$review_log" 2>&1 &
-    fi
+    continue
+  fi
+
+  log="$(ci_log_file "$branch" "$new")"
+  echo "forge: ci requested for $branch@${new:0:12} (log: $log)"
+  "$FORGE_BIN/forge-detach" "$FORGE_BIN/forge-ci" "$branch" "$new" </dev/null >>"$log" 2>&1 &
+  if [ "$ENABLE_REVIEW" -eq 1 ]; then
+    review_log="$FORGE_DIR/logs/review-$(sanitize "$branch").log"
+    "$FORGE_BIN/forge-detach" "$FORGE_BIN/forge-review" "$branch" "$new" </dev/null >"$review_log" 2>&1 &
   fi
 done
 

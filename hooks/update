@@ -1,108 +1,20 @@
 #!/usr/bin/env bash
-# Bare-repo update hook: master only advances through the forge merge gate;
-# Workgraph branch pushes invalidate old CI before their refs become visible.
+# Bare-repo update hook: network master updates are rejected. Workgraph's
+# merge command updates master directly with a locked ref transaction.
 set -euo pipefail
 
 refname="$1"
-oldvalue="$2"
-newvalue="$3"
-zero="0000000000000000000000000000000000000000"
 repository="$(git config --local --get forge.repository 2>/dev/null || true)"
-state_dir="$(git config --local --get forge.stateDir 2>/dev/null || true)"
 
-if [ "$refname" = "refs/heads/master" ]; then
-  if [ "${FORGE_MERGE:-}" != "1" ]; then
-    echo "forge: direct pushes to master are rejected." >&2
-    echo "forge: push a branch, then merge it with 'just forge-merge <branch>'." >&2
-    exit 1
-  fi
-
-  if [ "$repository" != "workgraph" ]; then
-    exit 0
-  fi
-
-  tested_ref="${FORGE_TESTED_REF:-}"
-  tested_sha="${FORGE_TESTED_SHA:-}"
-  expected_master="${FORGE_EXPECTED_MASTER:-}"
-  if [[ "$tested_ref" != refs/heads/* ]] || [[ ! "$tested_sha" =~ ^[0-9a-f]{40}$ ]] ||
-    [[ ! "$expected_master" =~ ^[0-9a-f]{40}$ ]] || [ -z "$state_dir" ]; then
-    echo "forge: Workgraph master requires the strict merge gate." >&2
-    exit 1
-  fi
-
-  branch="${tested_ref#refs/heads/}"
-  branch_key="branch-$(printf '%s' "$branch" | sha256sum | cut -d' ' -f1)"
-  state_file="$state_dir/state/$branch_key.state"
-  pending_file="$state_dir/state/mirror-pending.state"
-  state_repository="$(sed -n 's/^repository=//p' "$state_file" 2>/dev/null || true)"
-  state_branch="$(sed -n 's/^branch=//p' "$state_file" 2>/dev/null || true)"
-  state_sha="$(sed -n 's/^sha=//p' "$state_file" 2>/dev/null || true)"
-  state_status="$(sed -n 's/^status=//p' "$state_file" 2>/dev/null || true)"
-  pending_sha="$(sed -n 's/^sha=//p' "$pending_file" 2>/dev/null || true)"
-  pending_previous="$(sed -n 's/^previous=//p' "$pending_file" 2>/dev/null || true)"
-  current_tested="$(git rev-parse -q --verify "$tested_ref" 2>/dev/null || true)"
-  first_parent="$(git rev-parse -q --verify "$newvalue^1" 2>/dev/null || true)"
-  second_parent="$(git rev-parse -q --verify "$newvalue^2" 2>/dev/null || true)"
-  landed_tree="$(git rev-parse -q --verify "$newvalue^{tree}" 2>/dev/null || true)"
-  tested_tree="$(git rev-parse -q --verify "$tested_sha^{tree}" 2>/dev/null || true)"
-  if [ "$state_repository" != "workgraph" ] || [ "$state_branch" != "$branch" ] ||
-    [ "$current_tested" != "$tested_sha" ] || [ "$state_sha" != "$tested_sha" ] ||
-    [ "$state_status" != "pass" ] || [ "$oldvalue" != "$expected_master" ] ||
-    [ "$first_parent" != "$oldvalue" ] || [ "$second_parent" != "$tested_sha" ] ||
-    [ "$landed_tree" != "$tested_tree" ] || [ "$pending_sha" != "$newvalue" ] ||
-    [ "$pending_previous" != "$oldvalue" ]; then
-    echo "forge: Workgraph merge no longer matches the current tested head, ancestry, tree, identity, and pending mirror." >&2
-    exit 1
-  fi
+if [ "$refname" != "refs/heads/master" ]; then
   exit 0
 fi
 
-# Jiggy keeps its post-receive queueing. Tags and other non-head refs need no CI.
-if [ "$repository" != "workgraph" ] || [[ "$refname" != refs/heads/* ]]; then
-  exit 0
-fi
-if [ -z "$state_dir" ]; then
-  echo "forge: Workgraph branch update has no registered state directory." >&2
+if [ "$repository" = "workgraph" ] || [ "${FORGE_MERGE:-}" != "1" ]; then
+  echo "forge: direct pushes to master are rejected." >&2
+  echo "forge: push a branch, then merge it with 'forge-merge <branch>'." >&2
   exit 1
 fi
 
-branch="${refname#refs/heads/}"
-branch_key="branch-$(printf '%s' "$branch" | sha256sum | cut -d' ' -f1)"
-state_file="$state_dir/state/$branch_key.state"
-# update and post-receive share their receive-pack parent. This file carries
-# this hook's exact run id across ref publication without trusting ref state.
-receive_queue="$state_dir/state/queues/receive-$PPID-$branch_key.state"
-run_id="$(date +%s%N)-$$-$RANDOM"
-status="queued"
-log="$state_dir/logs/$newvalue.log"
-[ "$newvalue" != "$zero" ] || status="deleting"
-
-# Lock order matches forge-merge: merge first, then state. Once this queued
-# state is visible, no merge can reuse an older pass while receive-pack has
-# not yet published the ref or entered post-receive.
-mkdir -p "$state_dir/state/commits" "$state_dir/state/queues" "$state_dir/logs"
-exec 8>"$state_dir/merge.lock"
-flock 8
-exec 7>"$state_dir/state.lock"
-flock 7
-write_queue() { # write_queue <path>
-  local file="$1"
-  {
-    echo "repository=workgraph"
-    echo "branch=$branch"
-    echo "sha=$newvalue"
-    echo "old_sha=$oldvalue"
-    echo "status=$status"
-    echo "log=$log"
-    echo "run_id=$run_id"
-    echo "updated=$(date +%s)"
-  } >"$file.$$.tmp"
-  mv "$file.$$.tmp" "$file"
-}
-if [ "$newvalue" != "$zero" ]; then
-  write_queue "$state_dir/state/commits/$newvalue.state"
-fi
-write_queue "$receive_queue"
-write_queue "$state_file"
-
+# Jiggy keeps its existing local forge-merge push path.
 exit 0
