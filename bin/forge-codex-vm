@@ -16,7 +16,7 @@ source "$SCRIPT_DIR/forge-lib.sh"
 sha="${1:-}"
 prompt_file="${2:-}"
 schema_file="${3:-}"
-if [ -z "$sha" ] || [ ! -f "$prompt_file" ]; then
+if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]] || [ ! -f "$prompt_file" ] || { [ -n "$schema_file" ] && [ ! -f "$schema_file" ]; }; then
   echo "usage: forge-codex-vm <sha> <prompt-file> [output-schema-file]" >&2
   exit 2
 fi
@@ -36,16 +36,17 @@ rm -rf "$workdir"
 git clone -q "$BARE_REPO" "$workdir"
 git -C "$workdir" checkout -q "$sha"
 
-# The guest reads its instructions from the repo share; a generated script
-# avoids quoting the prompt (which can be ~100KB) through ssh argv.
-mkdir -p "$workdir/.forge-codex"
-cp "$prompt_file" "$workdir/.forge-codex/prompt.txt"
+# Keep generated files in the clone's private git directory. The checked-out
+# tree is untrusted and may contain symlinks at any normal path.
+trusted_dir="$workdir/.git/forge-codex"
+mkdir -p "$trusted_dir"
+cp "$prompt_file" "$trusted_dir/prompt.txt"
 schema_flag=""
 if [ -n "$schema_file" ]; then
-  cp "$schema_file" "$workdir/.forge-codex/schema.json"
-  schema_flag="--output-schema /host-repo/.forge-codex/schema.json"
+  cp "$schema_file" "$trusted_dir/schema.json"
+  schema_flag="--output-schema /host-repo/.git/forge-codex/schema.json"
 fi
-cat >"$workdir/.forge-codex/run.sh" <<GUEST
+cat >"$trusted_dir/run.sh" <<GUEST
 set -euo pipefail
 # v stages codex's auth into /session, but linux qemu 9p surfaces host files
 # as root-owned and the auth file is 0600 — unreadable for the agent user.
@@ -57,7 +58,7 @@ rm -rf /vm-cache/work
 git clone -q /host-repo /vm-cache/work
 cd /vm-cache/work
 git checkout -q $sha
-codex exec -s read-only --json $schema_flag "\$(cat /host-repo/.forge-codex/prompt.txt)" </dev/null
+codex exec -s read-only --json $schema_flag "\$(cat /host-repo/.git/forge-codex/prompt.txt)" </dev/null
 GUEST
 
 cd "$workdir"
@@ -74,4 +75,4 @@ vm_id="$(echo "$up_out" | awk 'NF {last=$0} END {print last}')"
 "$V_BIN" exec "$vm_id" -- "$GUEST_READY" >&2
 flock -u 9
 
-"$V_BIN" exec "$vm_id" -- "bash /host-repo/.forge-codex/run.sh"
+"$V_BIN" exec "$vm_id" -- "bash /host-repo/.git/forge-codex/run.sh"

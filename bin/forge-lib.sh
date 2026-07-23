@@ -74,6 +74,7 @@ case "$FORGE_REPOSITORY" in
 esac
 
 V_BIN="${FORGE_V_BIN:-$HOME/configs/bin/v}"
+SSH_BIN="${FORGE_SSH_BIN:-ssh}"
 V_BOOT_LOCK="$HOME/forge-vm-boot.lock"
 REVIEW_VM_MEM="${FORGE_REVIEW_VM_MEM:-2G}"
 CI_FAST_COMMAND="${FORGE_CI_FAST_COMMAND:-bash scripts/ci/npm_ci_cached.sh && just ci-fast}"
@@ -94,12 +95,27 @@ sanitize() {
   printf '%s' "$1" | sed 's/[^A-Za-z0-9_.-]/-/g'
 }
 
+# Workgraph branch state participates in the merge gate, so use a fixed-size,
+# collision-resistant ref key. Keep Jiggy's existing names for its UI/state.
+branch_key() {
+  if [ "$FORGE_REPOSITORY" = "workgraph" ]; then
+    printf 'branch-'
+    printf '%s' "$1" | sha256sum | cut -d' ' -f1
+  else
+    sanitize "$1"
+  fi
+}
+
 state_file() {
-  echo "$FORGE_DIR/state/$(sanitize "$1").state"
+  echo "$FORGE_DIR/state/$(branch_key "$1").state"
 }
 
 commit_state_file() {
   echo "$FORGE_DIR/state/commits/$1.state"
+}
+
+receive_queue_file() { # receive_queue_file <branch> <receive-id>
+  echo "$FORGE_DIR/state/queues/receive-$2-$(branch_key "$1").state"
 }
 
 ci_log_file() {

@@ -24,14 +24,19 @@ fail() {
 }
 trap fail ERR
 
-# GitHub is a mirror of the forge, never the source of truth. Force keeps a
-# stray direct GitHub push from wedging later forge deploys.
-current="$(git -C "$BARE_REPO" rev-parse -q --verify refs/heads/master)"
-if [ "$current" != "$sha" ]; then
-  echo "forge-deploy: master moved to ${current:0:12}; refusing stale mirror of ${sha:0:12}" >&2
-  false
+# GitHub is a mirror of the forge, never the source of truth. Workgraph must
+# mirror this exact merge. Jiggy keeps its older detached-deploy behavior: a
+# stale job mirrors current master, then still invokes its callback with sha.
+mirror_ref="master"
+if [ "$MIRROR_REQUIRED" -eq 1 ]; then
+  current="$(git -C "$BARE_REPO" rev-parse -q --verify refs/heads/master)"
+  if [ "$current" != "$sha" ]; then
+    echo "forge-deploy: master moved to ${current:0:12}; refusing stale mirror of ${sha:0:12}" >&2
+    false
+  fi
+  mirror_ref="$sha:refs/heads/master"
 fi
-if git -C "$BARE_REPO" push -q --force github "$sha:refs/heads/master" 2>/dev/null; then
+if git -C "$BARE_REPO" push -q --force github "$mirror_ref" 2>/dev/null; then
   if [ "$MIRROR_REQUIRED" -eq 1 ]; then
     clear_mirror_pending "$sha"
   fi
@@ -45,7 +50,7 @@ fi
 
 if [ -n "$DEPLOY_HOST" ] && [ -n "$DEPLOY_PATH" ]; then
   echo "forge-deploy: invoking $DEPLOY_HOST:$DEPLOY_PATH"
-  ssh -o BatchMode=yes "$DEPLOY_HOST" "$DEPLOY_PATH" "$sha"
+  "$SSH_BIN" -o BatchMode=yes "$DEPLOY_HOST" "$DEPLOY_PATH" "$sha"
 else
   echo "forge-deploy: no callback configured; mirror-only deploy"
 fi

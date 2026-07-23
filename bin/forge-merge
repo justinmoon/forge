@@ -37,8 +37,15 @@ head="$(git -C "$BARE_REPO" rev-parse -q --verify "refs/heads/$branch" 2>/dev/nu
 
 if [ "$force" != "--force" ]; then
   state="$(read_state "$branch" || true)"
+  state_repository="$(echo "$state" | sed -n 's/^repository=//p')"
+  state_branch="$(echo "$state" | sed -n 's/^branch=//p')"
   status="$(echo "$state" | sed -n 's/^status=//p')"
   state_sha="$(echo "$state" | sed -n 's/^sha=//p')"
+  if [ "$FORGE_REPOSITORY" = "workgraph" ] &&
+    { [ "$state_repository" != "$FORGE_REPOSITORY" ] || [ "$state_branch" != "$branch" ]; }; then
+    echo "forge-merge: CI state identity does not match Workgraph branch $branch" >&2
+    exit 1
+  fi
   if [ "$status" != "pass" ]; then
     if [ "$FORGE_REPOSITORY" = "workgraph" ]; then
       echo "forge-merge: CI for $branch is '$status', not 'pass'" >&2
