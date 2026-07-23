@@ -128,10 +128,10 @@ deploy_log_file() {
   fi
 }
 
-MIRROR_PENDING_FILE="$FORGE_DIR/state/mirror-pending.state"
+MIRROR_PENDING_REF="refs/forge/mirror-pending"
 
-_write_state_file() { # _write_state_file <file> <branch> <sha> <status> <log> [started]
-  local file="$1" branch="$2" sha="$3" status="$4" log="$5" started="${6:-}"
+_write_state_file() { # _write_state_file <file> <branch> <sha> <status> <log> [started] [run-id]
+  local file="$1" branch="$2" sha="$3" status="$4" log="$5" started="${6:-}" run_id="${7:-}"
   {
     echo "repository=$FORGE_REPOSITORY"
     echo "branch=$branch"
@@ -139,6 +139,7 @@ _write_state_file() { # _write_state_file <file> <branch> <sha> <status> <log> [
     echo "status=$status"
     echo "log=$log"
     [ -z "$started" ] || echo "started=$started"
+    [ -z "$run_id" ] || echo "run_id=$run_id"
     echo "updated=$(date +%s)"
   } >"$file.tmp"
   mv "$file.tmp" "$file"
@@ -158,6 +159,41 @@ write_current_branch_state() (
   flock 7
   head="$(git -C "$BARE_REPO" rev-parse -q --verify "refs/heads/$branch" 2>/dev/null || true)"
   [ "$head" != "$sha" ] || _write_state_file "$(state_file "$branch")" "$branch" "$sha" "$status" "$log" "$started"
+)
+
+# Jiggy keeps its push-generation state model. These locks live in subshells
+# so a CI process never holds the global state lock while its VM runs.
+queue_ci_state() (
+  local branch="$1" sha="$2" log="$3" run_id head status="queued"
+  [ "$FORGE_REPOSITORY" = "jiggy" ] || return 2
+  run_id="$(date +%s%N)-$$-$RANDOM"
+  exec 7>"$FORGE_DIR/state.lock"
+  flock 7
+  head="$(git -C "$BARE_REPO" rev-parse -q --verify "refs/heads/$branch" 2>/dev/null || true)"
+  [ "$head" = "$sha" ] || status="superseded"
+  if [ "$status" = "queued" ]; then
+    _write_state_file "$(state_file "$branch")" "$branch" "$sha" "$status" "$log" "" "$run_id"
+  fi
+  printf '%s\n' "$run_id"
+)
+
+write_ci_state() (
+  local branch="$1" sha="$2" status="$3" log="$4" started="${5:-}" run_id="${6:-}"
+  local head state state_sha state_run actual_status="$status"
+  [ "$FORGE_REPOSITORY" = "jiggy" ] || return 2
+  exec 7>"$FORGE_DIR/state.lock"
+  flock 7
+  head="$(git -C "$BARE_REPO" rev-parse -q --verify "refs/heads/$branch" 2>/dev/null || true)"
+  state="$(read_state "$branch" || true)"
+  state_sha="$(printf '%s\n' "$state" | sed -n 's/^sha=//p')"
+  state_run="$(printf '%s\n' "$state" | sed -n 's/^run_id=//p')"
+  if [ "$head" != "$sha" ] || [ -z "$run_id" ] || [ "$state_sha" != "$sha" ] || [ "$state_run" != "$run_id" ]; then
+    actual_status="superseded"
+  fi
+  if [ "$actual_status" != "superseded" ]; then
+    _write_state_file "$(state_file "$branch")" "$branch" "$sha" "$actual_status" "$log" "$started" "$run_id"
+  fi
+  printf '%s\n' "$actual_status"
 )
 
 write_gate_state() { # write_gate_state <sha> <status> <log> [started]
@@ -188,25 +224,15 @@ trusted_gate_status() { # trusted_gate_status <sha>; prints a validated status
   fi
 }
 
-mark_mirror_pending() { # mark_mirror_pending <new-master> <old-master>
-  local sha="$1" previous="$2"
-  {
-    echo "repository=workgraph"
-    echo "sha=$sha"
-    echo "previous=$previous"
-    echo "updated=$(date +%s)"
-  } >"$MIRROR_PENDING_FILE.tmp"
-  mv "$MIRROR_PENDING_FILE.tmp" "$MIRROR_PENDING_FILE"
-}
-
 pending_mirror_sha() {
-  [ -f "$MIRROR_PENDING_FILE" ] && sed -n 's/^sha=//p' "$MIRROR_PENDING_FILE"
+  git -C "$BARE_REPO" rev-parse -q --verify "$MIRROR_PENDING_REF" 2>/dev/null || true
 }
 
+# Expected-old deletion: a newer canonical merge may replace the pending ref
+# while an older mirror runs. In that case, leave the newer target pending.
 clear_mirror_pending() { # clear_mirror_pending <sha>
-  local sha="$1" pending
-  pending="$(pending_mirror_sha || true)"
-  [ -z "$pending" ] || [ "$pending" != "$sha" ] || rm -f "$MIRROR_PENDING_FILE"
+  local sha="$1"
+  git -C "$BARE_REPO" update-ref -d "$MIRROR_PENDING_REF" "$sha" 2>/dev/null || true
 }
 
 read_state() {

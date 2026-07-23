@@ -108,6 +108,18 @@ function writeGate(f, sha, status = "pass") {
   );
 }
 
+function pendingMirror(f) {
+  const result = attempt("git", ["rev-parse", "-q", "--verify", "refs/forge/mirror-pending"], { cwd: f.bare });
+  return result.status === 0 ? result.stdout.trim() : "";
+}
+
+function queueJiggy(f, branch, sha) {
+  const script = `source "$1"; queue_ci_state "$2" "$3" "$4"`;
+  return run("bash", ["-c", script, "queue", path.join(ROOT, "bin", "forge-lib.sh"), branch, sha, "test.log"], {
+    env: f.env,
+  }).trim();
+}
+
 function stateValue(f, branch, key) {
   const safe = branch.replace(/[^A-Za-z0-9_.-]/g, "-");
   const text = readFileSync(path.join(f.forgeDir, "state", `${safe}.state`), "utf8");
@@ -287,7 +299,77 @@ test("atomic Workgraph ref transaction aborts when the topic moves", () => {
     assert.match(result.stderr, /refs moved during the atomic/);
     assert.equal(git(f.bare, "rev-parse", "master"), f.base);
     assert.equal(git(f.bare, "rev-parse", "feature"), moved);
-    assert.equal(existsSync(path.join(f.forgeDir, "state", "mirror-pending.state")), false);
+    assert.equal(pendingMirror(f), "");
+  } finally {
+    rmSync(f.tmp, { recursive: true, force: true });
+  }
+});
+
+test("failed B transaction preserves older pending mirror A", () => {
+  const f = fixture();
+  try {
+    const goodMirror = git(f.bare, "remote", "get-url", "github");
+    git(f.bare, "remote", "set-url", "github", path.join(f.tmp, "missing", "github.git"));
+    writeGate(f, f.head);
+    assert.equal(attempt(path.join(ROOT, "bin", "forge-merge"), ["feature"], { env: f.env }).status, 0);
+    assert.equal(git(f.bare, "rev-parse", "master"), f.head);
+    assert.equal(pendingMirror(f), f.head);
+
+    writeFileSync(path.join(f.work, "b.txt"), "B\n");
+    git(f.work, "add", "b.txt");
+    git(f.work, "commit", "-m", "B");
+    const b = git(f.work, "rev-parse", "HEAD");
+    git(f.work, "push", "origin", "feature");
+    writeGate(f, b);
+    writeFileSync(path.join(f.work, "c.txt"), "C\n");
+    git(f.work, "add", "c.txt");
+    git(f.work, "commit", "-m", "move during B merge");
+    const moved = git(f.work, "rev-parse", "HEAD");
+    git(f.work, "push", "origin", `${moved}:refs/heads/preload-c`);
+    const mover = path.join(f.tmp, "move-b");
+    writeFileSync(mover, `#!/usr/bin/env bash\ngit -C "$1" update-ref "refs/heads/$4" ${moved}\n`);
+    chmodSync(mover, 0o755);
+    const failed = attempt(path.join(ROOT, "bin", "forge-merge"), ["feature"], {
+      env: { ...f.env, FORGE_TEST_BEFORE_REF_TRANSACTION: mover },
+    });
+    assert.notEqual(failed.status, 0);
+    assert.equal(git(f.bare, "rev-parse", "master"), f.head);
+    assert.equal(pendingMirror(f), f.head);
+    assert.notEqual(attempt("git", ["rev-parse", "master"], { cwd: f.github }).status, 0);
+    git(f.bare, "remote", "set-url", "github", goodMirror);
+  } finally {
+    rmSync(f.tmp, { recursive: true, force: true });
+  }
+});
+
+test("multiple canonical merges during outage retry only latest master", () => {
+  const f = fixture();
+  try {
+    const goodMirror = git(f.bare, "remote", "get-url", "github");
+    git(f.bare, "remote", "set-url", "github", path.join(f.tmp, "missing", "github.git"));
+    writeGate(f, f.head);
+    assert.equal(attempt(path.join(ROOT, "bin", "forge-merge"), ["feature"], { env: f.env }).status, 0);
+    assert.equal(pendingMirror(f), f.head);
+
+    const heads = [];
+    for (const name of ["B", "C"]) {
+      writeFileSync(path.join(f.work, `${name}.txt`), `${name}\n`);
+      git(f.work, "add", `${name}.txt`);
+      git(f.work, "commit", "-m", name);
+      const sha = git(f.work, "rev-parse", "HEAD");
+      heads.push(sha);
+      git(f.work, "push", "origin", "feature");
+      writeGate(f, sha);
+      const merged = attempt(path.join(ROOT, "bin", "forge-merge"), ["feature"], { env: f.env });
+      assert.equal(merged.status, 0, merged.stderr);
+      assert.equal(git(f.bare, "rev-parse", "master"), sha);
+      assert.equal(pendingMirror(f), sha);
+    }
+
+    git(f.bare, "remote", "set-url", "github", goodMirror);
+    run(path.join(ROOT, "bin", "forge-retry-mirror"), [], { env: f.env });
+    assert.equal(git(f.github, "rev-parse", "master"), heads.at(-1));
+    assert.equal(pendingMirror(f), "");
   } finally {
     rmSync(f.tmp, { recursive: true, force: true });
   }
@@ -308,6 +390,9 @@ test("direct Workgraph master pushes remain rejected", () => {
     assert.notEqual(result.status, 0);
     assert.match(result.stderr, /direct pushes to master are rejected/);
     assert.equal(git(f.bare, "rev-parse", "master"), f.base);
+    const privateRef = attempt("git", ["push", "origin", `${f.head}:refs/forge/mirror-pending`], { cwd: f.work });
+    assert.notEqual(privateRef.status, 0);
+    assert.match(privateRef.stderr, /private coordinator state/);
   } finally {
     rmSync(f.tmp, { recursive: true, force: true });
   }
@@ -359,14 +444,95 @@ test("mirror failure leaves canonical merge successful and retryable", () => {
     assert.equal(merged.status, 0, merged.stderr);
     assert.match(merged.stderr, /mirror remains pending/);
     assert.equal(git(f.bare, "rev-parse", "master"), f.head);
-    const pending = path.join(f.forgeDir, "state", "mirror-pending.state");
-    assert.match(readFileSync(pending, "utf8"), new RegExp(`sha=${f.head}`));
+    assert.equal(pendingMirror(f), f.head);
 
     git(f.bare, "remote", "set-url", "github", goodMirror);
     const retried = run(path.join(ROOT, "bin", "forge-retry-mirror"), [], { env: f.env });
     assert.match(retried, /mirrored/);
     assert.equal(git(f.github, "rev-parse", "master"), f.head);
-    assert.equal(existsSync(pending), false);
+    assert.equal(pendingMirror(f), "");
+  } finally {
+    rmSync(f.tmp, { recursive: true, force: true });
+  }
+});
+
+test("Jiggy A-B-A generations reject late completion from the first A", async () => {
+  const f = fixture("jiggy");
+  try {
+    writeFileSync(path.join(f.work, "file.txt"), "base\nfeature\nB\n");
+    git(f.work, "commit", "-am", "B");
+    const b = git(f.work, "rev-parse", "HEAD");
+    git(f.work, "push", "origin", `${b}:refs/heads/preload-b`);
+    const firstRun = queueJiggy(f, "feature", f.head);
+    const started = path.join(f.tmp, "first-a-started");
+    const release = path.join(f.tmp, "first-a-release");
+    const stub = path.join(f.tmp, "blocking-jiggy-ci");
+    writeFileSync(
+      stub,
+      `#!/usr/bin/env bash
+set -euo pipefail
+if [ ! -f ${JSON.stringify(started)} ]; then
+  touch ${JSON.stringify(started)}
+  while [ ! -f ${JSON.stringify(release)} ]; do sleep 0.02; done
+fi
+`,
+    );
+    chmodSync(stub, 0o755);
+    const env = { ...f.env, FORGE_JIGGY_CI_VM: stub };
+    const child = spawn(path.join(ROOT, "bin", "forge-ci"), ["feature", f.head, firstRun], {
+      env,
+      stdio: "ignore",
+    });
+    const completion = new Promise((resolve, reject) => {
+      child.on("error", reject);
+      child.on("close", resolve);
+    });
+    waitFor(() => existsSync(started), "first Jiggy A did not start");
+
+    git(f.bare, "update-ref", "refs/heads/feature", b, f.head);
+    const bRun = queueJiggy(f, "feature", b);
+    git(f.bare, "update-ref", "refs/heads/feature", f.head, b);
+    const finalRun = queueJiggy(f, "feature", f.head);
+    assert.notEqual(firstRun, bRun);
+    assert.notEqual(firstRun, finalRun);
+    writeFileSync(release, "");
+    assert.equal(await completion, 0);
+    assert.equal(stateValue(f, "feature", "run_id"), finalRun);
+    assert.equal(stateValue(f, "feature", "status"), "queued");
+
+    run(path.join(ROOT, "bin", "forge-ci"), ["feature", f.head, finalRun], { env });
+    assert.equal(stateValue(f, "feature", "run_id"), finalRun);
+    assert.equal(stateValue(f, "feature", "status"), "pass");
+  } finally {
+    writeFileSync(path.join(f.tmp, "first-a-release"), "", { flag: "a" });
+    rmSync(f.tmp, { recursive: true, force: true });
+  }
+});
+
+test("Jiggy rechecks fetched master ancestry before merging", () => {
+  const f = fixture("jiggy");
+  try {
+    const passing = path.join(f.tmp, "passing-jiggy-ci");
+    writeFileSync(passing, "#!/usr/bin/env bash\nexit 0\n");
+    chmodSync(passing, 0o755);
+    run(path.join(ROOT, "bin", "forge-ci"), ["feature", f.head], {
+      env: { ...f.env, FORGE_JIGGY_CI_VM: passing },
+    });
+    git(f.work, "checkout", "master");
+    writeFileSync(path.join(f.work, "advanced.txt"), "advanced\n");
+    git(f.work, "add", "advanced.txt");
+    git(f.work, "commit", "-m", "advance during Jiggy merge");
+    const advanced = git(f.work, "rev-parse", "HEAD");
+    git(f.work, "push", "origin", `${advanced}:refs/heads/preload-advanced`);
+    const advance = path.join(f.tmp, "advance-before-fetch");
+    writeFileSync(advance, `#!/usr/bin/env bash\ngit -C "$1" update-ref refs/heads/master ${advanced}\n`);
+    chmodSync(advance, 0o755);
+    const result = attempt(path.join(ROOT, "bin", "forge-merge"), ["feature"], {
+      env: { ...f.env, FORGE_TEST_BEFORE_JIGGY_FETCH: advance },
+    });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /master moved beyond tested ancestry/);
+    assert.equal(git(f.bare, "rev-parse", "master"), advanced);
   } finally {
     rmSync(f.tmp, { recursive: true, force: true });
   }

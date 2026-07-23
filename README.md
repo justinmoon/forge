@@ -47,7 +47,8 @@ also runs this retry, so host activation can use the existing setup call.
 - `~/forge/logs`: Jiggy CI, review, and deploy logs
 - `~/git/workgraph.git`: Workgraph canonical bare repository
 - `~/forge-workgraph/state/gates/<gate-id>/<sha>.state`: trusted Workgraph CI results
-- `~/forge-workgraph/state`: advisory branch and pending-mirror state
+- `~/forge-workgraph/state`: advisory branch state
+- `refs/forge/mirror-pending`: latest canonical commit awaiting a GitHub mirror
 - `~/forge-workgraph/logs`: gate-and-commit CI and mirror logs
 - `~/forge/reviews`, `~/forge/chats`: review artifacts
 - `~/forge/vm-cache`: persistent CI lane disks

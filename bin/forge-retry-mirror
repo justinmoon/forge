@@ -19,13 +19,7 @@ if [ -z "$pending" ]; then
   exit 0
 fi
 
-previous="$(sed -n 's/^previous=//p' "$MIRROR_PENDING_FILE")"
 current="$(git -C "$BARE_REPO" rev-parse -q --verify refs/heads/master)"
-if [ "$current" = "$previous" ]; then
-  clear_mirror_pending "$pending"
-  echo "forge-retry-mirror: cleared an unadvanced pending update ${pending:0:12}"
-  exit 0
-fi
 if [ "$current" != "$pending" ]; then
   echo "forge-retry-mirror: pending ${pending:0:12} does not match master ${current:0:12}" >&2
   exit 1

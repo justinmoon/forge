@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Run CI for an exact commit. Workgraph authorization is content-addressed by
-# gate id + full commit SHA; branch state is advisory only.
-# Usage: forge-ci <branch> <sha>
+# Run CI for an exact commit. Workgraph trusts gate id + SHA; Jiggy keeps its
+# existing branch push-generation state.
+# Usage: forge-ci <branch> <sha> [jiggy-run-id]
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
@@ -10,8 +10,9 @@ source "$SCRIPT_DIR/forge-lib.sh"
 
 branch="${1:-}"
 sha="${2:-}"
+run_id="${3:-}"
 if [ -z "$branch" ] || [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
-  echo "usage: forge-ci <branch> <40-character-sha>" >&2
+  echo "usage: forge-ci <branch> <40-character-sha> [jiggy-run-id]" >&2
   exit 2
 fi
 short="${sha:0:12}"
@@ -22,8 +23,6 @@ finished=0
 if [ "$FORGE_REPOSITORY" = "workgraph" ]; then
   exec >>"$log" 2>&1
   echo "forge-ci: repository=workgraph gate=$WORKGRAPH_GATE_ID branch=$branch sha=$sha"
-  # One VM run per content identity. A concurrent or repeated push waits, then
-  # reuses the trusted pass written by the first run.
   exec 8>"$FORGE_DIR/ci/$WORKGRAPH_GATE_ID-$sha.lock"
   flock 8
   if [ "$(trusted_gate_status "$sha")" = "pass" ]; then
@@ -31,38 +30,58 @@ if [ "$FORGE_REPOSITORY" = "workgraph" ]; then
     echo "forge-ci: reused $WORKGRAPH_GATE_ID@$sha"
     exit 0
   fi
+
+  finish_workgraph() {
+    local status="$1"
+    [ "$finished" -eq 0 ] || return 0
+    finished=1
+    write_gate_state "$sha" "$status" "$log" "$started"
+    write_current_branch_state "$branch" "$sha" "$status" "$log" "$started"
+    echo "forge-ci: $branch@$short -> $status ($(($(date +%s) - started))s)"
+  }
+  trap 'finish_workgraph "fail"' ERR
+  write_gate_state "$sha" "running" "$log" "$started"
+  write_current_branch_state "$branch" "$sha" "running" "$log" "$started"
+  echo "forge-ci: $branch@$short starting ($(date))"
+  rc=0
+  "$WORKGRAPH_CI_VM" "$sha" || rc=$?
+  echo "forge-ci: exit code $rc"
+  trap - ERR
+  if [ "$rc" -eq 0 ]; then
+    finish_workgraph "pass"
+  else
+    finish_workgraph "fail"
+  fi
+  exit 0
 fi
 
-finish() {
-  local status="$1"
+# Jiggy: each push gets a generation id. A late job can only publish while its
+# branch, SHA, and generation still match the queued state.
+if [ -z "$run_id" ]; then
+  run_id="$(queue_ci_state "$branch" "$sha" "$log")"
+fi
+finish_jiggy() {
+  local status="$1" actual
   [ "$finished" -eq 0 ] || return 0
   finished=1
-  if [ "$FORGE_REPOSITORY" = "workgraph" ]; then
-    write_gate_state "$sha" "$status" "$log" "$started"
-  fi
-  write_current_branch_state "$branch" "$sha" "$status" "$log" "$started"
-  echo "forge-ci: $branch@$short -> $status ($(($(date +%s) - started))s)"
+  actual="$(write_ci_state "$branch" "$sha" "$status" "$log" "$started" "$run_id")"
+  echo "forge-ci: $branch@$short -> $actual ($(($(date +%s) - started))s)"
 }
-trap 'finish "fail"' ERR
-
-if [ "$FORGE_REPOSITORY" = "workgraph" ]; then
-  write_gate_state "$sha" "running" "$log" "$started"
+trap 'finish_jiggy "error"' ERR
+initial="$(write_ci_state "$branch" "$sha" "running" "$log" "$started" "$run_id")"
+if [ "$initial" = "superseded" ]; then
+  finished=1
+  echo "forge-ci: $branch@$short -> superseded before start"
+  exit 0
 fi
-write_current_branch_state "$branch" "$sha" "running" "$log" "$started"
 echo "forge-ci: $branch@$short starting ($(date))"
-
 rc=0
-if [ "$CI_KIND" = "workgraph" ]; then
-  "$WORKGRAPH_CI_VM" "$sha" || rc=$?
-else
-  "$JIGGY_CI_VM" "$sha" "$CI_FAST_COMMAND" "$CI_BROWSER_COMMAND" || rc=$?
-fi
-
+"$JIGGY_CI_VM" "$sha" "$CI_FAST_COMMAND" "$CI_BROWSER_COMMAND" || rc=$?
 echo "forge-ci: exit code $rc"
 trap - ERR
 if [ "$rc" -eq 0 ]; then
-  finish "pass"
+  finish_jiggy "pass"
 else
-  finish "fail"
+  finish_jiggy "fail"
 fi
 exit 0

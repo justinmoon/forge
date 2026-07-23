@@ -6,6 +6,11 @@ set -euo pipefail
 refname="$1"
 repository="$(git config --local --get forge.repository 2>/dev/null || true)"
 
+if [ "$repository" = "workgraph" ] && [[ "$refname" = refs/forge/* ]]; then
+  echo "forge: refs/forge is private coordinator state." >&2
+  exit 1
+fi
+
 if [ "$refname" != "refs/heads/master" ]; then
   exit 0
 fi

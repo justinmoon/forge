@@ -36,18 +36,18 @@ if [ "$FORGE_REPOSITORY" = "workgraph" ]; then
     exit 1
   fi
 
-  # Record mirror work before changing canonical master. If the ref transaction
-  # aborts, remove this candidate; if mirroring fails after commit, keep it.
-  mark_mirror_pending "$head" "$master"
+  # Canonical master and its latest mirror target move in one transaction.
+  # A failed transaction leaves any older pending target untouched.
+  pending="$(pending_mirror_sha)"
+  pending_old="${pending:-0000000000000000000000000000000000000000}"
   if [ -n "${FORGE_TEST_BEFORE_REF_TRANSACTION:-}" ]; then
     "$FORGE_TEST_BEFORE_REF_TRANSACTION" "$BARE_REPO" "$master" "$head" "$branch"
   fi
   if ! {
-    printf 'start\nupdate refs/heads/master %s %s\nverify refs/heads/%s %s\nprepare\ncommit\n' \
-      "$head" "$master" "$branch" "$head" |
+    printf 'start\nupdate refs/heads/master %s %s\nupdate %s %s %s\nverify refs/heads/%s %s\nprepare\ncommit\n' \
+      "$head" "$master" "$MIRROR_PENDING_REF" "$head" "$pending_old" "$branch" "$head" |
       git -C "$BARE_REPO" update-ref --stdin
   }; then
-    clear_mirror_pending "$head"
     echo "forge-merge: refs moved during the atomic Workgraph merge; retry from current refs" >&2
     exit 1
   fi
@@ -98,12 +98,23 @@ if [ ! -d "$workdir/.git" ]; then
   git -C "$workdir" config user.email "forge@compute"
 fi
 cd "$workdir"
+if [ -n "${FORGE_TEST_BEFORE_JIGGY_FETCH:-}" ]; then
+  "$FORGE_TEST_BEFORE_JIGGY_FETCH" "$BARE_REPO" "$head" "$branch"
+fi
 git fetch -q --prune origin
 git reset -q --hard
 git checkout -q master
 git reset -q --hard origin/master
 current="$(git rev-parse -q --verify "origin/$branch")"
 [ "$current" = "$head" ] || { echo "forge-merge: branch moved during merge; retry" >&2; exit 1; }
+if ! git merge-base --is-ancestor origin/master "$head"; then
+  if [ "$force" = "--force" ]; then
+    echo "forge-merge: WARNING master moved beyond tested ancestry; merging anyway (--force)" >&2
+  else
+    echo "forge-merge: master moved beyond tested ancestry; re-land and rerun CI" >&2
+    exit 1
+  fi
+fi
 git merge --no-ff -q -m "merge: $branch (forge)" "origin/$branch"
 FORGE_MERGE=1 git push -q origin master
 echo "forge-merge: merged $branch (${head:0:12}) into master; deploy starting"
