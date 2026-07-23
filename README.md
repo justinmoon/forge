@@ -36,9 +36,9 @@ ref transaction. Branch state is advisory and never authorizes a merge.
 
 Workgraph has no review UI or deploy callback. GitHub remains an output mirror,
 not development ingress. Mirror failure does not undo or reject a canonical
-merge; durable pending state can be retried with
-`FORGE_REPOSITORY=workgraph bin/forge-retry-mirror`. `./setup.sh workgraph`
-also runs this retry, so host activation can use the existing setup call.
+merge. The compute systemd retry timer owns durable pending-mirror retries
+through `FORGE_REPOSITORY=workgraph bin/forge-retry-mirror`; setup only repairs
+the repository registration, remotes, and hooks.
 
 ## Runtime layout
 

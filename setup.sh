@@ -40,9 +40,5 @@ fi
 ln -sfn "$SCRIPT_DIR/hooks/update" "$BARE_REPO/hooks/update"
 ln -sfn "$SCRIPT_DIR/hooks/post-receive" "$BARE_REPO/hooks/post-receive"
 
-if [ "$FORGE_REPOSITORY" = "workgraph" ]; then
-  "$SCRIPT_DIR/bin/forge-retry-mirror"
-fi
-
 echo "forge-setup: done ($FORGE_REPOSITORY)"
 echo "forge-setup: mac remote: compute:git/$FORGE_REPOSITORY.git"

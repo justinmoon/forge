@@ -126,7 +126,7 @@ function stateValue(f, branch, key) {
   return text.match(new RegExp(`^${key}=(.*)$`, "m"))?.[1] ?? "";
 }
 
-test("setup keeps authoritative per-repo registration and existing hooks", () => {
+test("setup repairs both repos without retrying a pending Workgraph mirror", () => {
   for (const repository of ["workgraph", "jiggy"]) {
     const source = fixture(repository);
     try {
@@ -134,15 +134,28 @@ test("setup keeps authoritative per-repo registration and existing hooks", () =>
       const mirror = path.join(source.tmp, "setup-mirror.git");
       mkdirSync(home);
       run("git", ["init", "--bare", "--initial-branch=master", mirror]);
-      run(path.join(ROOT, "setup.sh"), repository === "workgraph" ? ["workgraph"] : [], {
-        env: { ...CLEAN_ENV, HOME: home, FORGE_SOURCE_REPO: source.bare, FORGE_GITHUB_URL: mirror },
-      });
+      const setupEnv = { ...CLEAN_ENV, HOME: home, FORGE_SOURCE_REPO: source.bare, FORGE_GITHUB_URL: mirror };
+      run(path.join(ROOT, "setup.sh"), repository === "workgraph" ? ["workgraph"] : [], { env: setupEnv });
       const bare = path.join(home, "git", `${repository}.git`);
       const stateDir = path.join(home, repository === "workgraph" ? "forge-workgraph" : "forge");
       assert.equal(git(bare, "config", "forge.repository"), repository);
       assert.equal(git(bare, "config", "forge.stateDir"), stateDir);
       assert.equal(readlinkSync(path.join(bare, "hooks", "update")), path.join(ROOT, "hooks", "update"));
       assert.equal(readlinkSync(path.join(bare, "hooks", "post-receive")), path.join(ROOT, "hooks", "post-receive"));
+      if (repository === "workgraph") {
+        const master = git(bare, "rev-parse", "master");
+        git(bare, "update-ref", "refs/forge/mirror-pending", master);
+        const missingMirror = path.join(source.tmp, "missing", "github.git");
+        const outageEnv = { ...setupEnv, FORGE_GITHUB_URL: missingMirror };
+        const output = run(path.join(ROOT, "setup.sh"), ["workgraph"], { env: outageEnv });
+        assert.match(output, /forge-setup: done/);
+        assert.equal(git(bare, "rev-parse", "refs/forge/mirror-pending"), master);
+        const retry = attempt(path.join(ROOT, "bin", "forge-retry-mirror"), [], {
+          env: { ...CLEAN_ENV, HOME: home, FORGE_REPOSITORY: "workgraph" },
+        });
+        assert.notEqual(retry.status, 0);
+        assert.match(`${retry.stdout}\n${retry.stderr}`, /mirror push failed/);
+      }
     } finally {
       rmSync(source.tmp, { recursive: true, force: true });
     }
